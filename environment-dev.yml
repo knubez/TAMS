@@ -23,6 +23,7 @@ dependencies:
   - joblib
   - netcdf4
   - pooch
+  - pyarrow
   - regionmask >=0.9
   - scipy
   - seaborn >=0.13.2
