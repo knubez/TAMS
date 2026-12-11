@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import logging
 import warnings
+from enum import StrEnum
+from enum import auto as _enum_auto
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 import numpy as np
 import pandas as pd
@@ -17,6 +19,7 @@ import xarray as xr
 if TYPE_CHECKING:
     from typing import Any
 
+    import geopandas
     import pooch
     import xarray
 
@@ -80,6 +83,17 @@ def tb_from_ir(r, ch: int):
     return tb
 
 
+class _ExampleFileType(StrEnum):
+    NETCDF = _enum_auto()
+    """netCDF. For example: brightness temperature."""
+
+    GEOPARQUET = _enum_auto()
+    """GeoParquet (of any internal compression). For example: tracked CEs."""
+
+    PARQUET = _enum_auto()
+    """Parquet (of any internal compression). For example: MCS stats (without CE/MCS shapes)."""
+
+
 class _ExampleFile(NamedTuple):
     key: str
     """Key to identify the example file."""
@@ -90,8 +104,23 @@ class _ExampleFile(NamedTuple):
     sha256: str
     """Expected (known) SHA256 hash of the file."""
 
-    fname: str | None = None
-    """File name to save as. ``{key}.nc`` will be used if not provided."""
+    file_type: _ExampleFileType = _ExampleFileType.NETCDF
+    """Sets the extension to use when saving the file."""
+
+    @property
+    def file_extension(self) -> str:
+        """File extension, determined by :attr:`file_type`."""
+        if self.file_type is _ExampleFileType.NETCDF:
+            return ".nc"
+        elif self.file_type in {_ExampleFileType.PARQUET, _ExampleFileType.GEOPARQUET}:
+            return ".parquet"
+        else:
+            raise AssertionError(f"Unexpected file type: {self.file_type}")
+
+    @property
+    def file_name(self) -> str:
+        """File name to save as (determined by :attr:`key` and :attr:`file_type`)."""
+        return f"{self.key}{self.file_extension}"
 
 
 _EXAMPLE_FILES: list[_ExampleFile] = [
@@ -106,7 +135,7 @@ _EXAMPLE_FILES: list[_ExampleFile] = [
         sha256="14ce08ff06e27e75c19e7a32570ee21302717b6bd073cebacac74807d2f0a7cb",
     ),
     _ExampleFile(
-        "imerg",
+        key="imerg",
         file_id="1wWV7eugFrw9T5h4NMFFKKr8kLcKKckn-",
         sha256="3aa2c2ca23d6c6d1abd3a9f3df5e0acae939e76d586c3a6ea1c7af807a99e154",
     ),
@@ -120,6 +149,12 @@ _EXAMPLE_FILES: list[_ExampleFile] = [
         key="mpas-regridded",
         file_id="1ZPuSXNIM8Vu2AF-L_GVTfx93QfiaWxIv",
         sha256="240d10c671d8d35a717f41a8343573447d1410355cf80e22c468c594c3401186",
+    ),
+    _ExampleFile(
+        key="mpas-regridded-identify",
+        file_id="1Fpm-5blySnBdOvE4EQM8_YLMpwzRr_cb",
+        sha256="f146ef16b98169c181e0dd5ba41984b2f638f488fb124fec6eb0ba21576f47af",
+        file_type=_ExampleFileType.GEOPARQUET,
     ),
     #
     _ExampleFile(
@@ -288,10 +323,11 @@ def fetch_example(key: str, *, progress: bool = False) -> Path:
             "It is available on conda-forge and PyPI as 'pooch'."
         ) from e
 
+    lut = _EXAMPLE_FILE_DIRECT_LUT
     try:
-        ef = _EXAMPLE_FILE_DIRECT_LUT[key]
+        ef = lut[key]
     except KeyError:
-        s_keys = ", ".join(repr(f.key) for f in _EXAMPLE_FILES)
+        s_keys = ", ".join(repr(k) for k in lut)
         raise ValueError(
             f"unknown example file key {key!r}. Available keys are: {s_keys}."
         ) from None
@@ -304,7 +340,7 @@ def fetch_example(key: str, *, progress: bool = False) -> Path:
         p = pooch.retrieve(
             url=ef.file_id,
             known_hash=f"sha256:{ef.sha256}",
-            fname=ef.fname or f"{ef.key}.nc",
+            fname=ef.file_name,
             path=_get_cache_dir(),
             downloader=partial(_gdownload, quiet=not progress),
         )
@@ -314,37 +350,12 @@ def fetch_example(key: str, *, progress: bool = False) -> Path:
     return Path(p)
 
 
-def open_example(
-    key: str,
+def _open_example(
+    key: str,  # un-narrowed to please mypy
     *,
     progress: bool = False,
     **kwargs,
-) -> xarray.Dataset:
-    """Open an example dataset with xarray.
-
-    Parameters
-    ----------
-    key
-        String identifying the example dataset.
-    progress
-        Show download progress if applicable.
-    **kwargs
-        Passed to :func:`xarray.open_dataset`.
-
-    Examples
-    --------
-    >>> import tams
-    >>> ds = tams.data.open_example("msg-tb")
-
-    See Also
-    --------
-    load_example
-        Loads the dataset into memory.
-
-    Notes
-    -----
-    .. versionadded:: 0.2.0
-    """
+) -> xarray.Dataset | geopandas.GeoDataFrame | pd.DataFrame:
     lut = {**_EXAMPLE_FILE_DIRECT_LUT, **_EXAMPLE_FILE_INDIRECT_LUT}
     try:
         ef = lut[key]
@@ -356,17 +367,60 @@ def open_example(
 
     p = fetch_example(ef.key, progress=progress)
     post = _EXAMPLE_POSTPROC.get(key, lambda ds: ds)
+    if ef.file_type is _ExampleFileType.NETCDF:
+        ds = xr.open_dataset(p, **kwargs)
+    elif ef.file_type is _ExampleFileType.GEOPARQUET:
+        import geopandas as gpd
 
-    return post(xr.open_dataset(p, **kwargs))
+        ds = gpd.read_parquet(p, **kwargs)
+    elif ef.file_type is _ExampleFileType.PARQUET:
+        ds = pd.read_parquet(p, **kwargs)
+    else:
+        raise AssertionError(f"Unexpected file type for key {key!r}: {ef.file_type}")
+
+    return post(ds)
 
 
-def load_example(
+@overload
+def open_example(
+    key: Literal[
+        "msg-rad-v0.1",
+        "msg-rad",
+        "msg-tb",
+        "imerg",
+        "mpas-regridded-v0.1",
+        "mpas-regridded",
+        "mpas-native-v0.1",
+        "mpas-native",
+        "mosa-test-1",
+        "mosa-test-2",
+        "mosa-test-3",
+        "mosa-test-4",
+        "docs-get-example-imerg",
+        "docs-get-example-mergir",
+    ],
+    *,
+    progress: bool = False,
+    **kwargs,
+) -> xarray.Dataset: ...
+
+
+@overload
+def open_example(
+    key: Literal["mpas-regridded-identify",],
+    *,
+    progress: bool = False,
+    **kwargs,
+) -> geopandas.GeoDataFrame: ...
+
+
+def open_example(
     key: str,
     *,
     progress: bool = False,
     **kwargs,
-) -> xarray.Dataset:
-    """Load an example dataset into memory with xarray.
+) -> xarray.Dataset | geopandas.GeoDataFrame | pd.DataFrame:
+    """Open an example dataset.
 
     Parameters
     ----------
@@ -375,12 +429,87 @@ def load_example(
     progress
         Show download progress if applicable.
     **kwargs
-        Passed to :func:`xarray.open_dataset`.
+        Passed to :func:`xarray.open_dataset`,
+        :func:`geopandas.read_parquet`,
+        or :func:`pandas.read_parquet`,
+        depending on the key.
+
+    Examples
+    --------
+    >>> import tams
+    >>> ds = tams.data.open_example("msg-tb")
+    >>> ce = tams.data.open_example("mpas-regridded-identify")
+
+    See Also
+    --------
+    load_example
+        Loads the data into memory.
+
+    Notes
+    -----
+    .. versionadded:: 0.2.0
+    """
+    return _open_example(key, progress=progress, **kwargs)
+
+
+@overload
+def load_example(
+    key: Literal[
+        "msg-rad-v0.1",
+        "msg-rad",
+        "msg-tb",
+        "imerg",
+        "mpas-regridded-v0.1",
+        "mpas-regridded",
+        "mpas-native-v0.1",
+        "mpas-native",
+        "mosa-test-1",
+        "mosa-test-2",
+        "mosa-test-3",
+        "mosa-test-4",
+        "docs-get-example-imerg",
+        "docs-get-example-mergir",
+    ],
+    *,
+    progress: bool = False,
+    **kwargs,
+) -> xarray.Dataset: ...
+
+
+@overload
+def load_example(
+    key: Literal["mpas-regridded-identify",],
+    *,
+    progress: bool = False,
+    **kwargs,
+) -> geopandas.GeoDataFrame: ...
+
+
+def load_example(
+    key: str,
+    *,
+    progress: bool = False,
+    **kwargs,
+) -> xarray.Dataset | geopandas.GeoDataFrame | pd.DataFrame:
+    """Load an example dataset into memory.
+
+    Parameters
+    ----------
+    key
+        String identifying the example dataset.
+    progress
+        Show download progress if applicable.
+    **kwargs
+        Passed to :func:`xarray.open_dataset`,
+        :func:`geopandas.read_parquet`,
+        or :func:`pandas.read_parquet`,
+        depending on the key.
 
     Examples
     --------
     >>> import tams
     >>> ds = tams.data.load_example("msg-tb")
+    >>> ce = tams.data.load_example("mpas-regridded-identify")
 
     See Also
     --------
@@ -392,8 +521,12 @@ def load_example(
     -----
     .. versionadded:: 0.2.0
     """
-    with open_example(key, progress=progress, **kwargs) as ds:
-        return ds.load()
+    ds = _open_example(key, progress=progress, **kwargs)
+    if isinstance(ds, xr.Dataset):
+        with ds as opened_ds:
+            return opened_ds.load()
+
+    return ds
 
 
 def _time_input_to_pandas(

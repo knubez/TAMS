@@ -81,7 +81,10 @@ if __name__ == "__main__":
         if ef.key.endswith("-v0.1"):
             print(f"Skipping {ef.key} (old version)\n\n")
             continue
-        fn = ef.fname or f"{ef.key}.nc"
+        if ef.file_extension != ".nc":
+            print(f"Skipping {ef.key} (non-NetCDF format)\n\n")
+            continue
+        fn = ef.file_name
         p = TMP / fn
         if p.exists() and args.use_cached:
             print(f"Using cached {ef.key}: {p.as_posix()}")
