@@ -43,6 +43,9 @@
 - The existing example datasets were updated to improve compression,
   and additional datasets have been added,
   including the MOSA test cases and a sample IMERG dataset ({pull}`70`).
+  A pre-identified CE dataset ({class}`~geopandas.GeoDataFrame`),
+  stored as GeoParquet (requires `pyarrow` to load),
+  has been added for use in tracking examples ({pull}`105`).
   See {ref}`example_datasets` for details.
 - Contouring ({func}`tams.contour`) now drops non-closed contours by default
   and computes whether the contour encloses higher or lower values
