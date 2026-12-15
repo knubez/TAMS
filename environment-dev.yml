@@ -19,7 +19,7 @@ dependencies:
   - dask-core
   - earthaccess
   - gdown
-  - h5netcdf
+  - h5netcdf-h5py
   - joblib
   - netcdf4
   - pooch
