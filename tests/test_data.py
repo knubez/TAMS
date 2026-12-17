@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import get_overloads
 
+import geopandas as gpd
 import pytest
 
 import tams
@@ -23,11 +24,14 @@ def _public_lut() -> dict[str, EF]:
     }
 
 
-def _public_current_keys() -> set[str]:
-    public_lut = _public_lut()
-    keys = {k for k in public_lut if re.search(r"-v\d+(?:\.\d+)*$", k) is None}
-    assert keys, "No current keys identified in the public LUT"
+def _current_keys(lut: dict[str, EF]) -> set[str]:
+    keys = {k for k in lut if re.search(r"-v\d+(?:\.\d+)*$", k) is None}
+    assert keys, "No current keys identified in LUT"
     return keys
+
+
+def _public_current_keys() -> set[str]:
+    return _current_keys(_public_lut())
 
 
 def _api_rst_example_table_keys() -> set[str]:
@@ -61,13 +65,19 @@ def _api_rst_example_table_keys() -> set[str]:
     return keys
 
 
-def _data_module_example_keys() -> set[str]:
-    keys = set()
-    for func_name in ("fetch_example", "open_example", "load_example"):
+def _data_module_example_keys() -> dict[str, set[str]]:
+    keys: dict[str, set[str]] = {
+        "fetch_example": set(),
+        "open_example": set(),
+        "load_example": set(),
+    }
+    for func_name in keys:
         func = getattr(tams.data, func_name)
         doc = func.__doc__ or ""
-        found = re.findall(r'tams\.data\.(?:fetch|open|load)_example\("([^"]+)"\)', doc)
-        keys.update(found)
+        for called, key in re.findall(
+            r'tams\.data\.((?:fetch|open|load)_example)\("([^"]+)"\)', doc
+        ):
+            keys[called].add(key)
     return keys
 
 
@@ -98,6 +108,13 @@ def test_load_mpas_sample(mpas):
     ds = mpas
     assert tuple(ds.data_vars) == ("tb", "pr")
     assert tuple(ds.coords) == ("time", "lon", "lat")
+
+
+def test_load_mpas_identify_sample(mpas_identify):
+    ce = mpas_identify
+    assert isinstance(ce, gpd.GeoDataFrame)
+    assert {"geometry", "time", "area_km2"} <= set(ce.columns)
+    assert len(ce) > 0
 
 
 @pytest.mark.parametrize("func_name", ["open_example", "load_example"])
@@ -133,10 +150,13 @@ def test_api_doc_example_table_up_to_date():
 
 
 def test_docstring_examples_current():
-    valid = _public_current_keys()
+    valid_direct = _current_keys(tams.data._EXAMPLE_FILE_DIRECT_LUT)
+    valid_public = _public_current_keys()
     observed = _data_module_example_keys()
-    assert observed, "No tams.data.*_example(...) calls found in data-module docstring examples"
-    assert observed <= valid
+    for func_name, keys in observed.items():
+        assert keys, f"No tams.data.{func_name}(...) calls found in docstring examples"
+    assert observed["fetch_example"] <= valid_direct
+    assert (observed["open_example"] | observed["load_example"]) <= valid_public
 
 
 @skipif_no_earthdata
