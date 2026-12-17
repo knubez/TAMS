@@ -304,7 +304,7 @@ def fetch_example(key: str, *, progress: bool = False) -> Path:
     Examples
     --------
     >>> import tams
-    >>> path = tams.data.fetch_example("msg-tb")
+    >>> path = tams.data.fetch_example("imerg")
 
     See Also
     --------
@@ -444,6 +444,8 @@ def open_example(
     --------
     load_example
         Loads the data into memory.
+    :ref:`example_datasets`
+        Example dataset descriptions.
 
     Notes
     -----
@@ -514,8 +516,10 @@ def load_example(
     See Also
     --------
     open_example
-        Just opens (:func:`xarray.open_dataset`) the dataset
-        (without triggering the load into memory).
+        Just opens the dataset
+        (without triggering the load into memory, if applicable).
+    :ref:`example_datasets`
+        Example dataset descriptions.
 
     Notes
     -----

@@ -48,7 +48,7 @@ repos:
       - id: nbstripout
         args:
           - --extra-keys
-          - metadata.kernelspec metadata.language_info.version
+          - metadata.kernelspec metadata.language_info.version cell.metadata.editable cell.metadata.slideshow
         exclude: '^docs/examples/tracking-options\.ipynb'
 
   - repo: https://github.com/codespell-project/codespell
