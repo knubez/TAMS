@@ -13,3 +13,9 @@ def msg_tb0():
 def mpas():
     """MPAS regridded example dataset."""
     return tams.data.open_example("mpas-regridded")
+
+
+@pytest.fixture
+def mpas_identify():
+    """Pre-identified CEs from the ``mpas-regridded`` example dataset."""
+    return tams.data.load_example("mpas-regridded-identify")

@@ -22,6 +22,7 @@ examples/tams-run.ipynb
 examples/tracking-options.ipynb
 examples/sample-mpas-ug-data.ipynb
 examples/identify.ipynb
+examples/track.ipynb
 examples/get.ipynb
 examples/idealized.ipynb
 ```
