@@ -2,13 +2,13 @@
 Utility functions supporting TAMS workflows.
 
 Includes general geometry (including antimeridian), pandas, plotting, and
-logging helpers. Unlike :mod:`tams.core`, most functions here are accessed
-through :mod:`tams.util` rather than the top-level :mod:`tams` namespace.
+logging helpers. Unlike the :ref:`core routines <core>`, most functions here
+are accessed through :mod:`tams.util` rather than the top-level :mod:`tams`
+namespace.
 """
 
 from __future__ import annotations
 
-import functools
 import logging
 import os
 import sys
@@ -221,7 +221,7 @@ def centroid(
     return cen
 
 
-def sort_ew(cs: geopandas.GeoDataFrame):
+def sort_ew(cs: geopandas.GeoDataFrame) -> geopandas.GeoDataFrame:
     """Sort the frame east to west descending, using the centroid lon value."""
     # TODO: optional reset_index ?
     return cs.assign(x=centroid(cs, crs=None).x).sort_values("x", ascending=False).drop(columns="x")
@@ -233,7 +233,22 @@ def cmap_section(
     stop: float = 1.0,
     num: int = 256,
 ) -> Colormap:
-    """Sample a portion of a colormap to make a new one."""
+    """Sample a portion of a colormap to make a new one.
+
+    Parameters
+    ----------
+    cmap : str or Colormap
+        Input colormap name or object.
+    start, stop
+        Normalized bounds in ``[0, 1]`` with ``start < stop``.
+    num
+        Number of color samples in the new colormap.
+
+    Returns
+    -------
+    Colormap
+        New :class:`~matplotlib.colors.ListedColormap` sampled from `cmap`.
+    """
     import matplotlib.pyplot as plt
     from matplotlib.colors import ListedColormap
 
@@ -289,7 +304,7 @@ def plot_tracked(
     cmap : str or Colormap, optional
         Colormap, used to indicate the time of each CE
         relative to the min and max time in the frame.
-        The default is the 0.2--0.85 section of ``'GnBu'``,
+        The default is the 0.2--0.85 section of ``'GnBu'`` (using :func:`cmap_section`),
         such that the earliest CEs are light green.
         Note that the upper bound will be used if there is only one unique time.
     cbar_kwargs
@@ -306,7 +321,7 @@ def plot_tracked(
     Notes
     -----
     .. versionchanged:: 0.2.0
-       Access via the top-level :mod:`tams` namespace is deprecated;
+       Access via the top-level :mod:`tams` namespace (:func:`tams.plot_tracked`) is deprecated;
        use :func:`tams.util.plot_tracked` instead.
     """
 
@@ -428,10 +443,6 @@ def plot_tracked(
         plt.colorbar(m, ax=ax, **cbar_kwargs)
 
 
-@functools.wraps(
-    plot_tracked,
-    assigned=("__name__", "__qualname__", "__annotations__"),
-)
 def _plot_tracked_deprecated(*args, **kwargs):
     """Plot CEs at a range of times (colors) with CE group ID (MCS ID) identified.
 
@@ -510,15 +521,27 @@ def set_logger_handler(
     """Set logging handler(s) for the "tams" logger.
     By default, resets to no handlers.
 
+    Parameters
+    ----------
+    stderr
+        Log to standard error.
+    stdout
+        Log to standard output.
+    file : str or Path, optional
+        Log to this file path.
+
     Examples
     --------
     To stderr:
+
     >>> set_logger_handler(stderr=True)
 
     To file:
+
     >>> set_logger_handler(file="tams.log")
 
     Reset to nothing:
+
     >>> set_logger_handler()
     """
     logger = get_logger()
@@ -557,10 +580,15 @@ def get_worker_logger():
     Special cases:
 
     * serial execution: the ``'tams'`` logger will be returned, unmodified
+
       - :func:`get_logger`
+
     * Dask: the ``'distributed.worker'`` logger will be returned, unmodified
+
       - ``client.get_worker_logs()``
+
     * Ray: the ``'ray'`` logger will be returned, unmodified
+
       - https://docs.ray.io/en/latest/ray-observability/user-guides/configure-logging.html
 
     Otherwise (joblib loky, multiprocessing, threading backends),

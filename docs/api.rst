@@ -85,6 +85,7 @@ Deprecated
    :toctree: api/
 
    calc_ellipse_eccen
+   plot_tracked
 
 
 Data
@@ -288,19 +289,50 @@ Simulate a collection of blobs:
    Sim.advance
    Sim.to_xarray
 
-.. currentmodule:: tams
-
 Utilities
 ---------
 
-Currently this is available at the top level (:mod:`tams`),
-but it may be separate in the future.
+:mod:`tams.util`
+
+.. automodule:: tams.util
+
+Geometry:
+
+.. autosummary::
+   :toctree: api/
+
+   centroid
+   reunite_antimeridian
+   split_antimeridian
+   sort_ew
+
+Plotting:
 
 .. autosummary::
    :toctree: api/
 
    plot_tracked
+   cmap_section
 
+Data / pandas:
+
+.. autosummary::
+   :toctree: api/
+
+   the_unique
+
+Logging (:func:`get_logger` is also available at the top level as ``tams.get_logger``):
+
+.. autosummary::
+   :toctree: api/
+
+   get_logger
+   set_logger_level
+   set_logger_handler
+   get_worker_logger
+
+
+.. currentmodule:: tams
 
 Options
 -------

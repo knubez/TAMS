@@ -220,7 +220,7 @@ def contour(
 
     Returns
     -------
-    cs : GeoDataFrame
+    :
         GeoDataframe of analyzed contours.
         Closed contours as :class:`~shapely.LinearRing`,
         open contours as :class:`~shapely.LineString`.
@@ -803,7 +803,7 @@ def identify(
 
     Returns
     -------
-    ces : list of GeoDataFrame
+    :
         List of dataframes of CE polygons.
         Columns:
 
