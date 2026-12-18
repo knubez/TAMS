@@ -17,7 +17,6 @@ import pandas as pd
 import xarray as xr
 
 from .util import (
-    _the_unique,
     _wrap_x_bounds,
     centroid,
     get_logger,
@@ -25,6 +24,7 @@ from .util import (
     reunite_antimeridian,
     sort_ew,
     split_antimeridian,
+    the_unique,
 )
 
 if TYPE_CHECKING:
@@ -1619,7 +1619,7 @@ def _classify_one(cs: geopandas.GeoDataFrame) -> str:
     area = time_groups[["area_km2", "area_core_km2"]].sum()
 
     # Get duration (time resolution of our CE data)
-    dt = time_groups["dtime"].apply(_the_unique)
+    dt = time_groups["dtime"].apply(the_unique)
     dur_tot = dt.sum()
 
     # Compute area-duration criteria

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
+    from typing import Any
+
     import geopandas
     import pandas
     import shapely
@@ -399,13 +401,34 @@ def plot_tracked(
         plt.colorbar(m, ax=ax, **cbar_kwargs)
 
 
-def _the_unique(s: pandas.Series):
-    """Return the one unique value or raise ValueError."""
+def the_unique(s: pandas.Series | pandas.Index, *, dropna: bool = False) -> Any:
+    """Return the single unique value in `s`, or raise :class:`ValueError`.
+
+    Parameters
+    ----------
+    s
+        Series or Index expected to contain exactly one unique value.
+    dropna
+        If ``True``, drop null values before checking uniqueness.
+        Default is ``False`` (matching :meth:`pandas.Series.unique`).
+
+    Raises
+    ------
+    ValueError
+        If `s` has zero unique values (empty, or all null when ``dropna=True``)
+        or more than one unique value.
+    """
+    if dropna:
+        s = s.dropna()
     u = s.unique()
-    if u.size == 1:
+    n = len(u)
+    if n == 1:
         return u[0]
-    else:
-        raise ValueError(f"the Series has more than one unique value: {u}")
+    if n == 0:
+        detail = "empty after dropping nulls" if dropna else "empty"
+        raise ValueError(f"expected 1 unique value, got 0 ({detail})")
+    preview = f"{u[:3].tolist()!r}..." if n > 3 else repr(u.tolist())
+    raise ValueError(f"expected 1 unique value, got {n}: {preview}")
 
 
 def get_logger() -> logging.Logger:
