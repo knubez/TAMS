@@ -12,28 +12,196 @@ import numpy as np
 if TYPE_CHECKING:
     import geopandas
     import pandas
+    import shapely
     from cartopy.mpl.geoaxes import GeoAxes
     from matplotlib.axes import Axes
     from matplotlib.colors import Colormap
 
 
+def reunite_antimeridian(
+    geom: shapely.Polygon | shapely.MultiPolygon,
+) -> shapely.Polygon | shapely.MultiPolygon:
+    """Reunite a geometry split across the antimeridian into continuous
+    longitude coordinates (shifting Western-hemisphere parts by +360°)
+    when doing so narrows its longitude span.
+
+    Parts touching ±180° are dissolved back together along the antimeridian
+    seam via :func:`shapely.union_all`. Non-crossing geometries are
+    returned unchanged.
+
+    See Also
+    --------
+    split_antimeridian
+        The inverse operation, splitting continuous geometries back into ``[-180, 180]``.
+    """
+    from shapely import MultiPolygon, Polygon, affinity, union_all
+
+    if not isinstance(geom, MultiPolygon) or geom.is_empty:
+        return geom
+
+    minx, _, maxx, _ = geom.bounds
+    if (maxx - minx) <= 180.0:
+        return geom
+
+    shifted_parts = [
+        affinity.translate(p, xoff=360.0) if p.bounds[2] <= 0.0 else p for p in geom.geoms
+    ]
+    shifted = MultiPolygon(shifted_parts)
+    s_minx, _, s_maxx, _ = shifted.bounds
+    if (s_maxx - s_minx) < (maxx - minx):
+        merged = union_all(shifted_parts)
+        assert isinstance(merged, (Polygon, MultiPolygon))
+        return merged
+
+    return geom
+
+
+def _wrap_x_bounds(
+    geom: shapely.Polygon | shapely.MultiPolygon,
+    *,
+    x_max: float,
+    y_max: float,
+) -> shapely.Polygon | shapely.MultiPolygon:
+    """Clip a polygon/multipolygon extending beyond ``[-x_max, x_max]`` into three
+    horizontal bands, wrap overflow bands by ``±2 * x_max``, and merge parts cleanly.
+    """
+    from shapely import MultiPolygon, Polygon, affinity, box, union_all
+
+    if geom.is_empty:
+        return geom
+
+    minx, _, maxx, _ = geom.bounds
+    if minx >= -x_max and maxx <= x_max:
+        return geom
+
+    def _extract_polys(g) -> list[Polygon]:
+        if g.is_empty:
+            return []
+        if isinstance(g, Polygon):
+            return [g]
+        if isinstance(g, MultiPolygon):
+            return [p for p in g.geoms if not p.is_empty]
+        return [p for p in getattr(g, "geoms", ()) if isinstance(p, Polygon) and not p.is_empty]
+
+    parts: list[Polygon] = []
+    if minx < -x_max:
+        for p in _extract_polys(geom.intersection(box(-3.0 * x_max, -y_max, -x_max, y_max))):
+            parts.append(affinity.translate(p, xoff=2.0 * x_max))
+    for p in _extract_polys(geom.intersection(box(-x_max, -y_max, x_max, y_max))):
+        parts.append(p)
+    if maxx > x_max:
+        for p in _extract_polys(geom.intersection(box(x_max, -y_max, 3.0 * x_max, y_max))):
+            parts.append(affinity.translate(p, xoff=-2.0 * x_max))
+
+    if not parts:
+        return geom
+    if len(parts) == 1:
+        return parts[0]
+    merged = union_all(parts)
+    assert isinstance(merged, (Polygon, MultiPolygon))
+    return merged
+
+
+def split_antimeridian(
+    geom: shapely.Polygon | shapely.MultiPolygon,
+) -> shapely.Polygon | shapely.MultiPolygon:
+    """Split a polygon or multipolygon extending beyond ``[-180, 180]`` longitude
+    at the antimeridian (``±180°``) and wrap overflow parts back into ``[-180, 180]``.
+
+    Geometries already within ``[-180, 180]`` are returned unchanged.
+
+    See Also
+    --------
+    reunite_antimeridian
+        The inverse operation, reuniting split antimeridian geometries.
+    """
+    return _wrap_x_bounds(geom, x_max=180.0, y_max=91.0)
+
+
+def centroid(
+    g: geopandas.GeoDataFrame | geopandas.GeoSeries,
+    *,
+    crs: str | None = "EPSG:32663",
+) -> geopandas.GeoSeries:
+    """Compute antimeridian-aware centroids of geometries in `g`.
+
+    Geometries split across the antimeridian are temporarily reunited via
+    :func:`reunite_antimeridian` before computing centroids, with resulting
+    longitudes wrapped back into ``[-180, 180)``.
+
+    Parameters
+    ----------
+    g
+        GeoDataFrame or GeoSeries of geometries.
+    crs
+        Projected CRS to compute centroids in before transforming back to `g.crs`.
+        Default is ``'EPSG:32663'`` (WGS 84 / World Equidistant Cylindrical).
+        Pass ``None`` or ``'none'`` to compute centroids directly in `g.crs`
+        without reprojecting (suppressing GeoPandas' geographic-CRS warning).
+
+    Returns
+    -------
+    :
+        GeoSeries of :class:`~shapely.Point` centroids with the same index and CRS as `g`.
+    """
+    import geopandas as gpd
+    from shapely import Point, affinity
+
+    s = g.geometry if isinstance(g, gpd.GeoDataFrame) else g
+    if s.empty:
+        return gpd.GeoSeries([], index=s.index, crs=s.crs)
+
+    skip_crs = crs is None or (isinstance(crs, str) and crs.lower() == "none")
+
+    if s.crs is not None and not s.crs.is_geographic:
+        return s.centroid if skip_crs else s.to_crs(crs).centroid.to_crs(s.crs)
+
+    reunited_list = [reunite_antimeridian(geom) if geom is not None else None for geom in s]
+    is_reunited = [r is not orig for r, orig in zip(reunited_list, s)]
+
+    if skip_crs:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                category=UserWarning,
+                message=r"Geometry is in a geographic CRS\. Results from 'centroid' are likely incorrect\.",
+            )
+            cen = gpd.GeoSeries(reunited_list, index=s.index, crs=s.crs).centroid
+    else:
+        crs0 = s.crs
+        if not any(is_reunited):
+            return s.to_crs(crs).centroid.to_crs(crs0)
+
+        # Shift reunited geometries by -180° so ±180° sits at 0° before projecting,
+        # avoiding PROJ longitude wrapping at ±180°.
+        work = [
+            affinity.translate(r, xoff=-180.0) if flag else r
+            for r, flag in zip(reunited_list, is_reunited)
+        ]
+        cen = gpd.GeoSeries(work, index=s.index, crs=crs0).to_crs(crs).centroid.to_crs(crs0)
+
+    if any(is_reunited):
+        xoff = 180.0 if not skip_crs else 0.0
+        cen = gpd.GeoSeries(
+            [
+                (
+                    Point(((pt.x + xoff + 180.0) % 360.0) - 180.0, pt.y)
+                    if (flag and pt is not None and not pt.is_empty)
+                    else pt
+                )
+                for pt, flag in zip(cen, is_reunited)
+            ],
+            index=s.index,
+            crs=s.crs,
+        )
+
+    return cen
+
+
 def sort_ew(cs: geopandas.GeoDataFrame):
     """Sort the frame east to west descending, using the centroid lon value."""
     # TODO: optional reset_index ?
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            category=UserWarning,
-            message="Geometry is in a geographic CRS. Results from 'centroid' are likely incorrect.",
-        )
-        # fmt: off
-        return (
-            cs
-            .assign(x=cs.geometry.centroid.x)
-            .sort_values("x", ascending=False)
-            .drop(columns="x")
-        )
-        # fmt: on
+    return cs.assign(x=centroid(cs, crs=None).x).sort_values("x", ascending=False).drop(columns="x")
 
 
 def cmap_section(
@@ -207,14 +375,9 @@ def plot_tracked(
 
         # Label blobs with assigned ID
         if label == "id":
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    category=UserWarning,
-                    message="Geometry is in a geographic CRS. Results from 'centroid' are likely incorrect.",
-                )
-                for id_, x, y in zip(g.mcs_id, g.centroid.x, g.centroid.y):
-                    ax.text(x, y, id_, **text_kwargs)  # type: ignore[arg-type]
+            cen = centroid(g, crs=None)
+            for id_, x, y in zip(g.mcs_id, cen.x, cen.y):
+                ax.text(x, y, id_, **text_kwargs)  # type: ignore[arg-type]
 
     if add_colorbar:
         import matplotlib as mpl
