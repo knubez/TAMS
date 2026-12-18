@@ -1,5 +1,14 @@
+"""
+Utility functions supporting TAMS workflows.
+
+Includes general geometry (including antimeridian), pandas, plotting, and
+logging helpers. Unlike :mod:`tams.core`, most functions here are accessed
+through :mod:`tams.util` rather than the top-level :mod:`tams` namespace.
+"""
+
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import sys
@@ -35,6 +44,10 @@ def reunite_antimeridian(
     --------
     split_antimeridian
         The inverse operation, splitting continuous geometries back into ``[-180, 180]``.
+
+    Notes
+    -----
+    .. versionadded:: 0.2.0
     """
     from shapely import MultiPolygon, Polygon, affinity, union_all
 
@@ -116,6 +129,10 @@ def split_antimeridian(
     --------
     reunite_antimeridian
         The inverse operation, reuniting split antimeridian geometries.
+
+    Notes
+    -----
+    .. versionadded:: 0.2.0
     """
     return _wrap_x_bounds(geom, x_max=180.0, y_max=91.0)
 
@@ -145,6 +162,10 @@ def centroid(
     -------
     :
         GeoSeries of :class:`~shapely.Point` centroids with the same index and CRS as `g`.
+
+    Notes
+    -----
+    .. versionadded:: 0.2.0
     """
     import geopandas as gpd
     from shapely import Point, affinity
@@ -281,6 +302,12 @@ def plot_tracked(
     aspect
         Figure width : height.
         If not provided, it is estimated using the ``total_bounds`` of `cs`.
+
+    Notes
+    -----
+    .. versionchanged:: 0.2.0
+       Access via the top-level :mod:`tams` namespace is deprecated;
+       use :func:`tams.util.plot_tracked` instead.
     """
 
     import matplotlib.pyplot as plt
@@ -401,6 +428,25 @@ def plot_tracked(
         plt.colorbar(m, ax=ax, **cbar_kwargs)
 
 
+@functools.wraps(
+    plot_tracked,
+    assigned=("__name__", "__qualname__", "__annotations__"),
+)
+def _plot_tracked_deprecated(*args, **kwargs):
+    """Plot CEs at a range of times (colors) with CE group ID (MCS ID) identified.
+
+    .. deprecated:: 0.2.0
+       Use :func:`tams.util.plot_tracked` instead.
+    """
+    warnings.warn(
+        "`tams.plot_tracked` is deprecated and will be removed from the top-level "
+        "`tams` namespace in a future version. Use `tams.util.plot_tracked` instead.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    return plot_tracked(*args, **kwargs)
+
+
 def the_unique(s: pandas.Series | pandas.Index, *, dropna: bool = False) -> Any:
     """Return the single unique value in `s`, or raise :class:`ValueError`.
 
@@ -417,6 +463,11 @@ def the_unique(s: pandas.Series | pandas.Index, *, dropna: bool = False) -> Any:
     ValueError
         If `s` has zero unique values (empty, or all null when ``dropna=True``)
         or more than one unique value.
+
+    Notes
+    -----
+    .. versionchanged:: 0.2.0
+       Promoted from private ``_the_unique`` and added the ``dropna`` parameter.
     """
     if dropna:
         s = s.dropna()

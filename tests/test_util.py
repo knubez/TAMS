@@ -39,3 +39,14 @@ def test_the_unique():
     df = pd.DataFrame({"g": [0, 0, 1, 1], "v": [10.0, np.nan, 20.0, 20.0]})
     res = df.groupby("g")["v"].agg(tams.util.the_unique, dropna=True)
     assert res.tolist() == [10.0, 20.0]
+
+
+def test_top_level_plot_tracked_deprecated(mocker):
+    spy = mocker.patch("tams.util.plot_tracked", return_value="sentinel")
+    with pytest.warns(
+        FutureWarning,
+        match=r"`tams\.plot_tracked` is deprecated.*Use `tams\.util\.plot_tracked` instead",
+    ):
+        out = tams.plot_tracked("dummy", label="none")
+    assert out == "sentinel"
+    spy.assert_called_once_with("dummy", label="none")

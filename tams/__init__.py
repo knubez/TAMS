@@ -4,7 +4,7 @@ TAMS - Tracking Algorithm for Mesoscale Convective Systems
 
 __version__ = "0.1.8"
 
-from . import data
+from . import data, util
 from .core import (
     Ellipse,
     calc_ellipse_eccen,
@@ -20,4 +20,5 @@ from .core import (
     track,
 )
 from .options import get_options, set_options
-from .util import get_logger, plot_tracked
+from .util import _plot_tracked_deprecated as plot_tracked
+from .util import get_logger
