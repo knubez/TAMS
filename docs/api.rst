@@ -314,14 +314,14 @@ Plotting:
    plot_tracked
    cmap_section
 
-Data / pandas:
+pandas:
 
 .. autosummary::
    :toctree: api/
 
    the_unique
 
-Logging (:func:`get_logger` is also available at the top level as ``tams.get_logger``):
+Logging:
 
 .. autosummary::
    :toctree: api/

@@ -2,7 +2,7 @@
 Utility functions supporting TAMS workflows.
 
 Includes general geometry (including antimeridian), pandas, plotting, and
-logging helpers. Unlike the :ref:`core routines <core>`, most functions here
+logging helpers. Unlike the :ref:`core routines <core>`, the functions here
 are accessed through :mod:`tams.util` rather than the top-level :mod:`tams`
 namespace.
 """

@@ -21,7 +21,6 @@ from .core import (
 )
 from .options import get_options, set_options
 from .util import _plot_tracked_deprecated as plot_tracked
-from .util import get_logger
 
 __all__ = (
     "Ellipse",
@@ -32,7 +31,6 @@ __all__ = (
     "data_in_contours",
     "eccentricity",
     "fit_ellipse",
-    "get_logger",
     "get_options",
     "identify",
     "overlap",
