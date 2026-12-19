@@ -281,7 +281,7 @@ def plot_tracked(
     ax: Axes | GeoAxes | None = None,
     size: float = 4,
     aspect: float | None = None,
-):
+) -> None:
     """Plot CEs at a range of times (colors) with CE group ID (MCS ID) identified.
 
     Parameters
@@ -469,6 +469,11 @@ def the_unique(s: pandas.Series | pandas.Index, *, dropna: bool = False) -> Any:
         If ``True``, drop null values before checking uniqueness.
         Default is ``False`` (matching :meth:`pandas.Series.unique`).
 
+    Returns
+    -------
+    :data:`~typing.Any`
+        The single unique value in `s`.
+
     Raises
     ------
     ValueError
@@ -574,7 +579,7 @@ def set_logger_handler(
         logger.addHandler(handler)
 
 
-def get_worker_logger():
+def get_worker_logger() -> logging.Logger:
     """Get logger for a worker process, adapting to the joblib backend.
 
     Special cases:
@@ -648,6 +653,7 @@ def get_worker_logger():
     # Set handler
     handler_setting = os.getenv("TAMS_WORKER_LOGGER_HANDLER", "").strip()
     if handler_setting != "":
+        h: logging.Handler
         if handler_setting == "stderr":
             h = logging.StreamHandler(sys.stderr)
             fmt = f"%(name)s:{fmt_file}"
@@ -661,7 +667,7 @@ def get_worker_logger():
         logger.addHandler(h)
 
     # Set log level
-    level_setting = os.getenv("TAMS_WORKER_LOGGER_LEVEL", "").strip()
+    level_setting: int | str = os.getenv("TAMS_WORKER_LOGGER_LEVEL", "").strip()
     try:
         level_setting = int(level_setting)
     except ValueError:
