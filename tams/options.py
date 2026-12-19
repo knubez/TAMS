@@ -14,12 +14,12 @@ class Options(TypedDict):
     """
 
     logger_level: int | str | None
-    """Logging level for the "tams" logger.
+    """Logging level for the ``'tams'`` logger.
     ``None`` -> ``logging.NOTSET``.
     """
 
     logger_handler: str | Path | None
-    """Logging handler for the "tams" logger.
+    """Logging handler for the ``'tams'`` logger.
     Special string values are ``'stderr'`` and ``'stdout'``;
     others are treated as file paths.
     ``None`` -> no handler (default).

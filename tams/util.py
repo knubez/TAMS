@@ -1,3 +1,12 @@
+"""
+Utility functions supporting TAMS workflows.
+
+Includes general geometry (including antimeridian), pandas, plotting, and
+logging helpers. Unlike the :ref:`core routines <core>`, the functions here
+are accessed through :mod:`tams.util` rather than the top-level :mod:`tams`
+namespace.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -10,30 +19,212 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
+    from typing import Any
+
     import geopandas
     import pandas
+    import shapely
     from cartopy.mpl.geoaxes import GeoAxes
     from matplotlib.axes import Axes
     from matplotlib.colors import Colormap
 
 
-def sort_ew(cs: geopandas.GeoDataFrame):
+def reunite_antimeridian(
+    geom: shapely.Polygon | shapely.MultiPolygon,
+) -> shapely.Polygon | shapely.MultiPolygon:
+    """Reunite a geometry split across the antimeridian into continuous
+    longitude coordinates (shifting Western-hemisphere parts by +360°)
+    when doing so narrows its longitude span.
+
+    Parts touching ±180° are dissolved back together along the antimeridian
+    seam via :func:`shapely.union_all`. Non-crossing geometries are
+    returned unchanged.
+
+    See Also
+    --------
+    split_antimeridian
+        The inverse operation, splitting continuous geometries back into ``[-180, 180]``.
+
+    Notes
+    -----
+    .. versionadded:: 0.2.0
+    """
+    from shapely import MultiPolygon, Polygon, affinity, union_all
+
+    if not isinstance(geom, MultiPolygon) or geom.is_empty:
+        return geom
+
+    minx, _, maxx, _ = geom.bounds
+    if (maxx - minx) <= 180.0:
+        return geom
+
+    shifted_parts = [
+        affinity.translate(p, xoff=360.0) if p.bounds[2] <= 0.0 else p for p in geom.geoms
+    ]
+    shifted = MultiPolygon(shifted_parts)
+    s_minx, _, s_maxx, _ = shifted.bounds
+    if (s_maxx - s_minx) < (maxx - minx):
+        merged = union_all(shifted_parts)
+        assert isinstance(merged, (Polygon, MultiPolygon))
+        return merged
+
+    return geom
+
+
+def _wrap_x_bounds(
+    geom: shapely.Polygon | shapely.MultiPolygon,
+    *,
+    x_max: float,
+    y_max: float,
+) -> shapely.Polygon | shapely.MultiPolygon:
+    """Clip a polygon/multipolygon extending beyond ``[-x_max, x_max]`` into three
+    horizontal bands, wrap overflow bands by ``±2 * x_max``, and merge parts cleanly.
+    """
+    from shapely import MultiPolygon, Polygon, affinity, box, union_all
+
+    if geom.is_empty:
+        return geom
+
+    minx, _, maxx, _ = geom.bounds
+    if minx >= -x_max and maxx <= x_max:
+        return geom
+
+    def _extract_polys(g) -> list[Polygon]:
+        if g.is_empty:
+            return []
+        if isinstance(g, Polygon):
+            return [g]
+        if isinstance(g, MultiPolygon):
+            return [p for p in g.geoms if not p.is_empty]
+        return [p for p in getattr(g, "geoms", ()) if isinstance(p, Polygon) and not p.is_empty]
+
+    parts: list[Polygon] = []
+    if minx < -x_max:
+        for p in _extract_polys(geom.intersection(box(-3.0 * x_max, -y_max, -x_max, y_max))):
+            parts.append(affinity.translate(p, xoff=2.0 * x_max))
+    for p in _extract_polys(geom.intersection(box(-x_max, -y_max, x_max, y_max))):
+        parts.append(p)
+    if maxx > x_max:
+        for p in _extract_polys(geom.intersection(box(x_max, -y_max, 3.0 * x_max, y_max))):
+            parts.append(affinity.translate(p, xoff=-2.0 * x_max))
+
+    if not parts:
+        return geom
+    if len(parts) == 1:
+        return parts[0]
+    merged = union_all(parts)
+    assert isinstance(merged, (Polygon, MultiPolygon))
+    return merged
+
+
+def split_antimeridian(
+    geom: shapely.Polygon | shapely.MultiPolygon,
+) -> shapely.Polygon | shapely.MultiPolygon:
+    """Split a polygon or multipolygon extending beyond ``[-180, 180]`` longitude
+    at the antimeridian (``±180°``) and wrap overflow parts back into ``[-180, 180]``.
+
+    Geometries already within ``[-180, 180]`` are returned unchanged.
+
+    See Also
+    --------
+    reunite_antimeridian
+        The inverse operation, reuniting split antimeridian geometries.
+
+    Notes
+    -----
+    .. versionadded:: 0.2.0
+    """
+    return _wrap_x_bounds(geom, x_max=180.0, y_max=91.0)
+
+
+def centroid(
+    g: geopandas.GeoDataFrame | geopandas.GeoSeries,
+    *,
+    crs: str | None = "EPSG:32663",
+) -> geopandas.GeoSeries:
+    """Compute antimeridian-aware centroids of geometries in `g`.
+
+    Geometries split across the antimeridian are temporarily reunited via
+    :func:`reunite_antimeridian` before computing centroids, with resulting
+    longitudes wrapped back into ``[-180, 180)``.
+
+    Parameters
+    ----------
+    g
+        GeoDataFrame or GeoSeries of geometries.
+    crs
+        Projected CRS to compute centroids in before transforming back to `g.crs`.
+        Default is ``'EPSG:32663'`` (WGS 84 / World Equidistant Cylindrical).
+        Pass ``None`` or ``'none'`` to compute centroids directly in `g.crs`
+        without reprojecting (suppressing GeoPandas' geographic-CRS warning).
+
+    Returns
+    -------
+    :
+        GeoSeries of :class:`~shapely.Point` centroids with the same index and CRS as `g`.
+
+    Notes
+    -----
+    .. versionadded:: 0.2.0
+    """
+    import geopandas as gpd
+    from shapely import Point, affinity
+
+    s = g.geometry if isinstance(g, gpd.GeoDataFrame) else g
+    if s.empty:
+        return gpd.GeoSeries([], index=s.index, crs=s.crs)
+
+    skip_crs = crs is None or (isinstance(crs, str) and crs.lower() == "none")
+
+    if s.crs is not None and not s.crs.is_geographic:
+        return s.centroid if skip_crs else s.to_crs(crs).centroid.to_crs(s.crs)
+
+    reunited_list = [reunite_antimeridian(geom) if geom is not None else None for geom in s]
+    is_reunited = [r is not orig for r, orig in zip(reunited_list, s)]
+
+    if skip_crs:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                category=UserWarning,
+                message=r"Geometry is in a geographic CRS\. Results from 'centroid' are likely incorrect\.",
+            )
+            cen = gpd.GeoSeries(reunited_list, index=s.index, crs=s.crs).centroid
+    else:
+        crs0 = s.crs
+        if not any(is_reunited):
+            return s.to_crs(crs).centroid.to_crs(crs0)
+
+        # Shift reunited geometries by -180° so ±180° sits at 0° before projecting,
+        # avoiding PROJ longitude wrapping at ±180°.
+        work = [
+            affinity.translate(r, xoff=-180.0) if flag else r
+            for r, flag in zip(reunited_list, is_reunited)
+        ]
+        cen = gpd.GeoSeries(work, index=s.index, crs=crs0).to_crs(crs).centroid.to_crs(crs0)
+
+    if any(is_reunited):
+        xoff = 180.0 if not skip_crs else 0.0
+        cen = gpd.GeoSeries(
+            [
+                (
+                    Point(((pt.x + xoff + 180.0) % 360.0) - 180.0, pt.y)
+                    if (flag and pt is not None and not pt.is_empty)
+                    else pt
+                )
+                for pt, flag in zip(cen, is_reunited)
+            ],
+            index=s.index,
+            crs=s.crs,
+        )
+
+    return cen
+
+
+def sort_ew(cs: geopandas.GeoDataFrame) -> geopandas.GeoDataFrame:
     """Sort the frame east to west descending, using the centroid lon value."""
     # TODO: optional reset_index ?
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            category=UserWarning,
-            message="Geometry is in a geographic CRS. Results from 'centroid' are likely incorrect.",
-        )
-        # fmt: off
-        return (
-            cs
-            .assign(x=cs.geometry.centroid.x)
-            .sort_values("x", ascending=False)
-            .drop(columns="x")
-        )
-        # fmt: on
+    return cs.assign(x=centroid(cs, crs=None).x).sort_values("x", ascending=False).drop(columns="x")
 
 
 def cmap_section(
@@ -42,7 +233,22 @@ def cmap_section(
     stop: float = 1.0,
     num: int = 256,
 ) -> Colormap:
-    """Sample a portion of a colormap to make a new one."""
+    """Sample a portion of a colormap to make a new one.
+
+    Parameters
+    ----------
+    cmap : str or Colormap
+        Input colormap name or object.
+    start, stop
+        Normalized bounds in ``[0, 1]`` with ``start < stop``.
+    num
+        Number of color samples in the new colormap.
+
+    Returns
+    -------
+    Colormap
+        New :class:`~matplotlib.colors.ListedColormap` sampled from `cmap`.
+    """
     import matplotlib.pyplot as plt
     from matplotlib.colors import ListedColormap
 
@@ -75,7 +281,7 @@ def plot_tracked(
     ax: Axes | GeoAxes | None = None,
     size: float = 4,
     aspect: float | None = None,
-):
+) -> None:
     """Plot CEs at a range of times (colors) with CE group ID (MCS ID) identified.
 
     Parameters
@@ -98,7 +304,7 @@ def plot_tracked(
     cmap : str or Colormap, optional
         Colormap, used to indicate the time of each CE
         relative to the min and max time in the frame.
-        The default is the 0.2--0.85 section of ``'GnBu'``,
+        The default is the 0.2--0.85 section of ``'GnBu'`` (using :func:`cmap_section`),
         such that the earliest CEs are light green.
         Note that the upper bound will be used if there is only one unique time.
     cbar_kwargs
@@ -111,6 +317,12 @@ def plot_tracked(
     aspect
         Figure width : height.
         If not provided, it is estimated using the ``total_bounds`` of `cs`.
+
+    Notes
+    -----
+    .. versionchanged:: 0.2.0
+       Access via the top-level :mod:`tams` namespace (:func:`tams.plot_tracked`) is deprecated;
+       use :func:`tams.util.plot_tracked` instead.
     """
 
     import matplotlib.pyplot as plt
@@ -207,14 +419,9 @@ def plot_tracked(
 
         # Label blobs with assigned ID
         if label == "id":
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    category=UserWarning,
-                    message="Geometry is in a geographic CRS. Results from 'centroid' are likely incorrect.",
-                )
-                for id_, x, y in zip(g.mcs_id, g.centroid.x, g.centroid.y):
-                    ax.text(x, y, id_, **text_kwargs)  # type: ignore[arg-type]
+            cen = centroid(g, crs=None)
+            for id_, x, y in zip(g.mcs_id, cen.x, cen.y):
+                ax.text(x, y, id_, **text_kwargs)  # type: ignore[arg-type]
 
     if add_colorbar:
         import matplotlib as mpl
@@ -236,13 +443,59 @@ def plot_tracked(
         plt.colorbar(m, ax=ax, **cbar_kwargs)
 
 
-def _the_unique(s: pandas.Series):
-    """Return the one unique value or raise ValueError."""
+def _plot_tracked_deprecated(*args, **kwargs):
+    """Plot CEs at a range of times (colors) with CE group ID (MCS ID) identified.
+
+    .. deprecated:: 0.2.0
+       Use :func:`tams.util.plot_tracked` instead.
+    """
+    warnings.warn(
+        "`tams.plot_tracked` is deprecated and will be removed from the top-level "
+        "`tams` namespace in a future version. Use `tams.util.plot_tracked` instead.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    return plot_tracked(*args, **kwargs)
+
+
+def the_unique(s: pandas.Series | pandas.Index, *, dropna: bool = False) -> Any:
+    """Return the single unique value in `s`, or raise :class:`ValueError`.
+
+    Parameters
+    ----------
+    s
+        Series or Index expected to contain exactly one unique value.
+    dropna
+        If ``True``, drop null values before checking uniqueness.
+        Default is ``False`` (matching :meth:`pandas.Series.unique`).
+
+    Returns
+    -------
+    :data:`~typing.Any`
+        The single unique value in `s`.
+
+    Raises
+    ------
+    ValueError
+        If `s` has zero unique values (empty, or all null when ``dropna=True``)
+        or more than one unique value.
+
+    Notes
+    -----
+    .. versionchanged:: 0.2.0
+       Promoted from private ``_the_unique`` and added the ``dropna`` parameter.
+    """
+    if dropna:
+        s = s.dropna()
     u = s.unique()
-    if u.size == 1:
+    n = len(u)
+    if n == 1:
         return u[0]
-    else:
-        raise ValueError(f"the Series has more than one unique value: {u}")
+    if n == 0:
+        detail = "empty after dropping nulls" if dropna else "empty"
+        raise ValueError(f"expected 1 unique value, got 0 ({detail})")
+    preview = f"{u[:3].tolist()!r}..." if n > 3 else repr(u.tolist())
+    raise ValueError(f"expected 1 unique value, got {n}: {preview}")
 
 
 def get_logger() -> logging.Logger:
@@ -253,7 +506,7 @@ def get_logger() -> logging.Logger:
 
 
 def set_logger_level(level: int | str) -> None:
-    """Set the logging level for the "tams" logger.
+    """Set the logging level for the ``'tams'`` logger.
 
     Parameters
     ----------
@@ -270,18 +523,30 @@ def set_logger_handler(
     stdout: bool = False,
     file: str | Path | None = None,
 ) -> None:
-    """Set logging handler(s) for the "tams" logger.
+    """Set logging handler(s) for the ``'tams'`` logger.
     By default, resets to no handlers.
+
+    Parameters
+    ----------
+    stderr
+        Log to standard error.
+    stdout
+        Log to standard output.
+    file : str or Path, optional
+        Log to this file path.
 
     Examples
     --------
     To stderr:
+
     >>> set_logger_handler(stderr=True)
 
     To file:
+
     >>> set_logger_handler(file="tams.log")
 
     Reset to nothing:
+
     >>> set_logger_handler()
     """
     logger = get_logger()
@@ -314,16 +579,21 @@ def set_logger_handler(
         logger.addHandler(handler)
 
 
-def get_worker_logger():
+def get_worker_logger() -> logging.Logger:
     """Get logger for a worker process, adapting to the joblib backend.
 
     Special cases:
 
     * serial execution: the ``'tams'`` logger will be returned, unmodified
+
       - :func:`get_logger`
+
     * Dask: the ``'distributed.worker'`` logger will be returned, unmodified
+
       - ``client.get_worker_logs()``
+
     * Ray: the ``'ray'`` logger will be returned, unmodified
+
       - https://docs.ray.io/en/latest/ray-observability/user-guides/configure-logging.html
 
     Otherwise (joblib loky, multiprocessing, threading backends),
@@ -383,6 +653,7 @@ def get_worker_logger():
     # Set handler
     handler_setting = os.getenv("TAMS_WORKER_LOGGER_HANDLER", "").strip()
     if handler_setting != "":
+        h: logging.Handler
         if handler_setting == "stderr":
             h = logging.StreamHandler(sys.stderr)
             fmt = f"%(name)s:{fmt_file}"
@@ -396,7 +667,7 @@ def get_worker_logger():
         logger.addHandler(h)
 
     # Set log level
-    level_setting = os.getenv("TAMS_WORKER_LOGGER_LEVEL", "").strip()
+    level_setting: int | str = os.getenv("TAMS_WORKER_LOGGER_LEVEL", "").strip()
     try:
         level_setting = int(level_setting)
     except ValueError:

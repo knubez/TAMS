@@ -301,3 +301,188 @@ def test_identify_no_ces_warning(msg_tb0):
     )
     with pytest.warns(UserWarning, match=r"No CEs identified for time steps: \[1, 2\]"):
         _ = tams.identify(ctt)
+
+
+@pytest.mark.parametrize("convex_hull", [True, False])
+def test_identify_antimeridian_idealized_blob(convex_hull):
+    from tams.idealized import Blob, Field
+
+    lat = np.arange(-10.0, 10.5, 0.5)
+    lon = np.arange(-179.75, 180.0, 0.5)
+    blob = Blob(center=(0, 0), width=6, height=4, angle=15, depth=30)
+    da_ref = Field(blob, lat=lat, lon=lon).to_xarray()
+
+    # Roll halfway in lon so the identical blob is centered on ±180°
+    da_am = da_ref.roll(lon=lon.size // 2, roll_coords=False)
+
+    ce_ref = tams.identify(da_ref, convex_hull=convex_hull)[0]
+    assert len(ce_ref) == 1
+
+    # Opt-in: default is_global=False misses the antimeridian-crossing blob
+    with pytest.warns(UserWarning, match="No CEs identified"):
+        ce_default = tams.identify(da_am, convex_hull=convex_hull)[0]
+    assert ce_default.empty
+
+    # With is_global=True: blob is identified, split into a valid MultiPolygon in [-180, 180]
+    with pytest.warns(
+        UserWarning, match="cross the antimeridian and were split into MultiPolygons"
+    ):
+        ce_am = tams.identify(da_am, is_global=True, convex_hull=convex_hull)[0]
+
+    assert len(ce_am) == 1
+    geom = ce_am.geometry.iloc[0]
+    assert geom.geom_type == "MultiPolygon"
+    assert geom.is_valid
+    coords = shapely.get_coordinates(geom)
+    assert (coords[:, 0] >= -180.0).all() and (coords[:, 0] <= 180.0).all()
+
+    assert ce_am.area_km2.iloc[0] == pytest.approx(ce_ref.area_km2.iloc[0], rel=1e-6)
+    assert ce_am.area_core_km2.iloc[0] == pytest.approx(ce_ref.area_core_km2.iloc[0], rel=1e-6)
+    core_geom = ce_am.core.iloc[0]
+    assert core_geom.geom_type == "MultiPolygon"
+    assert core_geom.is_valid
+
+    # Public reunite / split round-trip
+    reunited = tams.util.reunite_antimeridian(geom)
+    assert reunited.geom_type == "Polygon"
+    assert reunited.is_valid
+    resplit = tams.util.split_antimeridian(reunited)
+    assert resplit.geom_type == "MultiPolygon"
+    assert geom.symmetric_difference(resplit).area == pytest.approx(0.0, abs=1e-12)
+
+    # Downstream ellipse fit & eccentricity
+    # (Splitting/reuniting adds two boundary vertices at ±180°, slightly shifting the
+    # unweighted least-squares vertex fit by ~1e-4.)
+    ell_ref = tams.fit_ellipse(ce_ref.geometry.iloc[0])
+    ell_am = tams.fit_ellipse(geom)
+    assert ell_am.eccentricity == pytest.approx(ell_ref.eccentricity, rel=1e-3)
+    assert ell_am.width == pytest.approx(ell_ref.width, rel=1e-3)
+    assert ell_am.height == pytest.approx(ell_ref.height, rel=1e-3)
+    assert abs(ell_am.center[0]) == pytest.approx(180.0, abs=1e-2)
+    assert ell_am.center[1] == pytest.approx(0.0, abs=1e-2)
+    assert tams.eccentricity(geom) == pytest.approx(
+        tams.eccentricity(ce_ref.geometry.iloc[0]), rel=1e-3
+    )
+
+    # Downstream projection across ±180° (u_projection != 0)
+    for u in (-10, 0, 10):
+        proj = tams.project(ce_am, u=u)
+        assert proj.is_valid.all()
+        proj_area = proj.to_crs("EPSG:32663").area.iloc[0] / 1e6
+        assert proj_area == pytest.approx(ce_am.area_km2.iloc[0], rel=1e-6)
+
+    # Antimeridian-aware centroid (default EPSG:32663 and crs=None/"none")
+    for crs in ("EPSG:32663", None, "none"):
+        cen = tams.util.centroid(ce_am, crs=crs)
+        assert cen.crs == ce_am.crs
+        assert abs(cen.x.iloc[0]) == pytest.approx(180.0, abs=1e-2)
+        assert cen.y.iloc[0] == pytest.approx(0.0, abs=1e-2)
+
+
+@pytest.mark.parametrize(
+    "lon",
+    [
+        pytest.param(np.arange(0.0, 360.0, 1.0), id="0-to-360"),
+        pytest.param(np.linspace(-180.0, 180.0, 361), id="inclusive-180"),
+    ],
+)
+def test_identify_is_global_lon_range_check(lon):
+    lat = np.arange(-10.0, 11.0, 1.0)
+    da = xr.DataArray(
+        np.full((lat.size, lon.size), 270.0),
+        dims=("lat", "lon"),
+        coords={"lat": lat, "lon": lon},
+    )
+    with pytest.raises(ValueError, match=r"Longitudes must be in \[-180, 180\)"):
+        tams.identify(da, is_global=True)
+
+
+def test_split_antimeridian_touching_wrapped_parts_valid():
+    # Wrapped piece from [178, 182] lands at [-180, -178], sharing an edge with [-178, -175].
+    # Wrapping must merge touching parts so the returned geometry stays valid.
+    geom = shapely.MultiPolygon(
+        [
+            shapely.box(178.0, -2.0, 182.0, 2.0),
+            shapely.box(-178.0, -2.0, -175.0, 2.0),
+        ]
+    )
+    res = tams.util.split_antimeridian(geom)
+    assert res.is_valid
+    assert res.area == pytest.approx(geom.area)
+
+
+def test_identify_antimeridian_no_duplicates_and_grid_types():
+    from tams.idealized import Blob, Field
+
+    lat = np.arange(-10.0, 11.0, 1.0)
+    lon = np.arange(-179.5, 180.0, 1.0)
+
+    # Blob at (0°, 0°) rolled to ±180°, plus blobs at (0°, 0°) and (140°, 0°) (inside Pass 2 window)
+    da_am_only = Field(
+        Blob(center=(0, 0), width=6, height=6, depth=30), lat=lat, lon=lon
+    ).to_xarray()
+    da_am_only = da_am_only.roll(lon=lon.size // 2, roll_coords=False)
+    da_others = Field(
+        [
+            Blob(center=(0, 0), width=6, height=6, depth=30),
+            Blob(center=(140, 0), width=6, height=6, depth=30),
+        ],
+        lat=lat,
+        lon=lon,
+    ).to_xarray()
+    da = xr.ufuncs.minimum(da_am_only, da_others)
+
+    # 1. Structured 1-D: Pass 1 (2 blobs) + Pass 2 (1 antimeridian blob), zero duplicates
+    with pytest.warns(UserWarning, match=r"1 CE\(s\) cross the antimeridian"):
+        ce_1d = tams.identify(da, is_global=True)[0]
+    assert len(ce_1d) == 3
+    assert ce_1d.geom_type.value_counts().to_dict() == {"Polygon": 2, "MultiPolygon": 1}
+    assert ce_1d.is_valid.all()
+
+    # 2. Structured 2-D curvilinear (dims y/x with 2-D lon/lat coords)
+    lon2d, lat2d = np.meshgrid(lon, lat)
+    da_curv = xr.DataArray(
+        da.values,
+        dims=("y", "x"),
+        coords={"lat": (("y", "x"), lat2d), "lon": (("y", "x"), lon2d)},
+    )
+    with pytest.warns(UserWarning, match=r"1 CE\(s\) cross the antimeridian"):
+        ce_2d = tams.identify(da_curv, is_global=True)[0]
+    assert len(ce_2d) == 3
+    assert ce_2d.geom_type.value_counts().to_dict() == {"Polygon": 2, "MultiPolygon": 1}
+    assert ce_2d.is_valid.all()
+
+    # 3. Unstructured 1-D (flattened cell dim)
+    da_ug = xr.DataArray(
+        da.values.ravel(),
+        dims=("cell",),
+        coords={"lat": (("cell",), lat2d.ravel()), "lon": (("cell",), lon2d.ravel())},
+    )
+    with pytest.warns(UserWarning, match=r"1 CE\(s\) cross the antimeridian"):
+        ce_ug = tams.identify(da_ug, is_global=True)[0]
+    assert len(ce_ug) == 3
+    assert ce_ug.geom_type.value_counts().to_dict() == {"Polygon": 2, "MultiPolygon": 1}
+    assert ce_ug.is_valid.all()
+
+
+def test_classify_antimeridian_mcc():
+    import pandas as pd
+
+    from tams.idealized import Blob, Field
+
+    lat = np.arange(-10.0, 11.0, 1.0)
+    lon = np.arange(-179.5, 180.0, 1.0)
+    # Circular blob (eccentricity ~ 0 <= 0.7) sized for MCC (>= 50k km2 CE, >= 25k km2 core)
+    da_am = (
+        Field(Blob(center=(0, 0), width=6, height=6, depth=40), lat=lat, lon=lon)
+        .to_xarray()
+        .roll(lon=lon.size // 2, roll_coords=False)
+    )
+    with pytest.warns(UserWarning, match=r"1 CE\(s\) cross the antimeridian"):
+        ce0 = tams.identify(da_am, is_global=True)[0]
+    assert ce0.geometry.iloc[0].geom_type == "MultiPolygon"
+
+    times = pd.date_range("2020-01-01", periods=7, freq="1h")
+    tracked = tams.track([ce0.copy() for _ in times], times)
+    classified = tams.classify(tracked)
+    assert (classified["mcs_class"] == "MCC").all()
