@@ -506,7 +506,7 @@ def get_logger() -> logging.Logger:
 
 
 def set_logger_level(level: int | str) -> None:
-    """Set the logging level for the "tams" logger.
+    """Set the logging level for the ``'tams'`` logger.
 
     Parameters
     ----------
@@ -523,7 +523,7 @@ def set_logger_handler(
     stdout: bool = False,
     file: str | Path | None = None,
 ) -> None:
-    """Set logging handler(s) for the "tams" logger.
+    """Set logging handler(s) for the ``'tams'`` logger.
     By default, resets to no handlers.
 
     Parameters
