@@ -37,6 +37,13 @@
 - The minimum GeoPandas version is now
   [1.0.0](https://geopandas.org/en/stable/docs/changelog.html#version-1-0-0-june-24-2024)
   ({pull}`87`).
+- Accessing `plot_tracked` from the top-level {mod}`tams` namespace
+  ({func}`tams.plot_tracked`) is deprecated and emits a `FutureWarning`;
+  use {func}`tams.util.plot_tracked` instead ({pull}`106`).
+- Utility functions in {mod}`tams.util` are now documented in the API reference
+  ({pull}`106`).
+- `tams.util._the_unique` has been promoted to public ({func}`tams.util.the_unique`)
+  with a new `dropna` option ({pull}`106`).
 
 ### New features
 
@@ -59,4 +66,18 @@
 - {func}`tams.fit_ellipse` can be used to obtain the ellipse fit parameters
   used for the eccentricity calculation ({pull}`85`).
   It returns a named tuple ({class}`~tams.Ellipse`).
-- Specify `cmap` in {func}`tams.plot_tracked` ({pull}`89`).
+- Specify `cmap` in {func}`tams.util.plot_tracked` ({pull}`89`).
+- Identify CEs crossing the antimeridian (±180° longitude) by passing
+  `is_global=True` to {func}`tams.identify` ({pull}`106`).
+  Crossing CEs are returned as split {class}`~shapely.MultiPolygon` geometries
+  in `[-180, 180]` longitude[^split-lon] (requiring input longitudes in `[-180, 180)`),
+  with a warning noting caveats for planar GeoPandas operations.
+  Affected TAMS routines handle split CEs automatically.
+- Antimeridian-aware geometry helpers {func}`tams.util.centroid`,
+  {func}`tams.util.reunite_antimeridian`, and {func}`tams.util.split_antimeridian`
+  have been added ({pull}`106`).
+
+[^split-lon]:
+    Unlike periodic input grids (`[-180, 180)`), split polygon vertices
+    span closed `[-180, 180]` because the eastern cut edge lies on `+180°` and the
+    western cut edge lies on `-180°`.

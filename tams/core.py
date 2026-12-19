@@ -16,7 +16,16 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from .util import _the_unique, get_logger, get_worker_logger, sort_ew
+from .util import (
+    _wrap_x_bounds,
+    centroid,
+    get_logger,
+    get_worker_logger,
+    reunite_antimeridian,
+    sort_ew,
+    split_antimeridian,
+    the_unique,
+)
 
 if TYPE_CHECKING:
     import geopandas
@@ -32,6 +41,10 @@ logger = get_logger()
 _RE_BRACKETED_COORDS = re.compile(r"\[[0-9eE+\-.,\s]+\]")
 
 _KEEP_INVALID_CONTOUR_EXPLANATION_LOCATION = False
+
+# Half-width (degrees) around ±180° used for the second contouring pass
+# when `is_global=True` in `identify` (set to 180.0 for full shifted globe).
+_ANTIMERIDIAN_WINDOW_HALF_WIDTH: float = 90.0
 
 
 def _remove_validity_explanation_location(s: str) -> str:
@@ -207,7 +220,7 @@ def contour(
 
     Returns
     -------
-    cs : GeoDataFrame
+    :
         GeoDataframe of analyzed contours.
         Closed contours as :class:`~shapely.LinearRing`,
         open contours as :class:`~shapely.LineString`.
@@ -431,6 +444,236 @@ def _size_filter(
     return ce
 
 
+def _check_lon_range(x: xarray.DataArray) -> tuple[float, float]:
+    """Validate that finite longitudes in `x` lie in [-180, 180) and return (min, max)."""
+    lon = np.asarray(x["lon"], dtype=float)
+    if np.isnan(lon).all():
+        raise ValueError("longitude coordinate is all null")
+    lon_min = float(np.nanmin(lon))
+    lon_max = float(np.nanmax(lon))
+    if not (lon_min >= -180.0 and lon_max < 180.0):
+        raise ValueError(
+            f"Longitudes must be in [-180, 180) when `is_global=True` "
+            f"(got [{lon_min:g}, {lon_max:g}]). "
+            "Convert longitudes to [-180, 180) first, e.g. `((lon + 180) % 360) - 180` "
+            "(and reorder/roll along the longitude dimension for structured grids)."
+        )
+    return lon_min, lon_max
+
+
+def _shift_lon_to_antimeridian(
+    x: xarray.DataArray,
+    *,
+    unstructured: bool,
+    half_width: float | None = None,
+) -> xarray.DataArray:
+    """Shift longitudes from ``[-180, 180)`` to antimeridian-centered coords (``±180° -> 0°``),
+    optionally subsetting to ``[-half_width, +half_width]`` around the antimeridian.
+    """
+    if half_width is None:
+        half_width = _ANTIMERIDIAN_WINDOW_HALF_WIDTH
+    if not (0.0 < half_width <= 180.0):
+        raise ValueError(f"`half_width` must be in (0, 180], got {half_width!r}")
+
+    lon_da = x["lon"]
+    lon = np.asarray(lon_da, dtype=float)
+    lon_shifted = np.where(lon < 0.0, lon + 180.0, lon - 180.0)
+
+    if unstructured:
+        if lon_da.ndim != 1:
+            raise ValueError(f"Expected 1-D `lon` for unstructured data, got dims {lon_da.dims}")
+        cell_dim = lon_da.dims[0]
+        if half_width < 180.0:
+            mask = np.abs(lon_shifted) <= half_width
+            if not np.any(mask):
+                raise ValueError(
+                    "No grid points found within the antimeridian window "
+                    f"(±{half_width:g}° of ±180°); is the data actually global?"
+                )
+            return x.isel({cell_dim: mask}).assign_coords(lon=(cell_dim, lon_shifted[mask]))
+        return x.assign_coords(lon=(cell_dim, lon_shifted))
+
+    if lon_da.ndim == 1:
+        lon_dim = lon_da.dims[0]
+        if half_width < 180.0:
+            keep = np.flatnonzero(np.abs(lon_shifted) <= half_width)
+        else:
+            keep = np.arange(lon.size)
+        if keep.size < 2:
+            raise ValueError(
+                "Too few longitude points found within the antimeridian window "
+                f"(±{half_width:g}° of ±180°); is the data actually global?"
+            )
+        order = keep[np.argsort(lon_shifted[keep])]
+        return x.isel({lon_dim: order}).assign_coords(lon=(lon_dim, lon_shifted[order]))
+
+    if lon_da.ndim == 2:
+        # Curvilinear 2-D lon: identify zonal axis via larger median span
+        span_ax0 = float(np.nanmedian(np.nanmax(lon, axis=0) - np.nanmin(lon, axis=0)))
+        span_ax1 = float(np.nanmedian(np.nanmax(lon, axis=1) - np.nanmin(lon, axis=1)))
+        lon_axis = 1 if span_ax1 >= span_ax0 else 0
+        lat_axis = 1 - lon_axis
+        lon_dim = lon_da.dims[lon_axis]
+
+        # Use equatorial-most profile to avoid high-latitude distortion when rolling
+        lat = np.asarray(x["lat"], dtype=float)
+        if lat.ndim == 2:
+            eq_idx = int(np.nanargmin(np.abs(np.nanmean(lat, axis=lon_axis))))
+        else:
+            eq_idx = lon.shape[lat_axis] // 2
+        lon_eq = lon[eq_idx, :] if lon_axis == 1 else lon[:, eq_idx]
+        lon_shifted_eq = lon_shifted[eq_idx, :] if lon_axis == 1 else lon_shifted[:, eq_idx]
+
+        # Ensure original lon is ascending along lon_axis before rolling
+        x_work = x
+        lon_s_work = lon_shifted
+        if lon_eq.size >= 2 and np.nanmedian(np.diff(lon_eq)) < 0:
+            x_work = x_work.isel({lon_dim: slice(None, None, -1)})
+            lon_s_work = np.flip(lon_s_work, axis=lon_axis)
+            lon_shifted_eq = lon_shifted_eq[::-1]
+
+        shift = -int(np.nanargmin(lon_shifted_eq))
+        x_rolled = x_work.roll({lon_dim: shift}, roll_coords=True)
+        lon_s_rolled = np.roll(lon_s_work, shift, axis=lon_axis)
+        eq_rolled = np.roll(lon_shifted_eq, shift)
+
+        if half_width < 180.0:
+            keep = np.flatnonzero(np.abs(eq_rolled) <= half_width)
+            if keep.size < 2:
+                raise ValueError(
+                    "Too few longitude points found within the antimeridian window "
+                    f"(±{half_width:g}° of ±180°); is the data actually global?"
+                )
+            x_rolled = x_rolled.isel({lon_dim: keep})
+            lon_s_rolled = np.take(lon_s_rolled, keep, axis=lon_axis)
+
+        return x_rolled.assign_coords(lon=(lon_da.dims, lon_s_rolled))
+
+    raise ValueError(f"Expected 1-D or 2-D `lon`, got {lon_da.ndim}-D")
+
+
+def _largest_contour_edge_sign(
+    *css: geopandas.GeoDataFrame,
+) -> bool | None:
+    """Return ``encloses_higher`` of the largest closed contour across one or more contour frames."""
+    from shapely import Polygon
+
+    best_area = -1.0
+    best_sign: bool | None = None
+    for cs in css:
+        if cs.empty:
+            continue
+        closed = cs.query("closed")
+        if closed.empty:
+            continue
+        # shortcut: degree area matches current EPSG:32663 argmax but inflates near poles;
+        # upgrade alongside `_contours_to_polygons` when improving the area calculation
+        areas = [Polygon(r).area for r in closed.geometry]
+        imax = int(np.argmax(areas))
+        if areas[imax] > best_area:
+            best_area = areas[imax]
+            best_sign = bool(closed.iloc[imax].encloses_higher)
+    return best_sign
+
+
+def _identify_polygons(
+    ctt: xr.DataArray,
+    threshold: float,
+    *,
+    convex_hull: bool,
+    unstructured: bool | None,
+    triangulation: Triangulation | None,
+    is_global: bool,
+    ctt_shifted: xr.DataArray | None = None,
+    triangulation_shifted: Triangulation | None = None,
+    lon_bounds: tuple[float, float] | None = None,
+) -> geopandas.GeoDataFrame:
+    """Contour `ctt` at `threshold` and convert to polygons, optionally handling the antimeridian."""
+    import geopandas as gpd
+    from shapely import LineString, affinity, box
+
+    cs1 = contour(
+        ctt,
+        threshold,
+        unstructured=unstructured,
+        triangulation=triangulation,
+        closed_only=True,
+    )
+
+    if not is_global:
+        polys = _contours_to_polygons(cs1)
+        if convex_hull and not polys.empty:
+            polys["geometry"] = polys.geometry.convex_hull
+        return polys.pipe(sort_ew).reset_index(drop=True)
+
+    assert ctt_shifted is not None and lon_bounds is not None
+    lon_min, lon_max = lon_bounds
+
+    cs2 = contour(
+        ctt_shifted,
+        threshold,
+        unstructured=unstructured,
+        triangulation=triangulation_shifted,
+        closed_only=True,
+    )
+
+    # Infer edge sign jointly across Pass 1 and Pass 2 so neither pass flips on orphaned holes
+    edge_sign = _largest_contour_edge_sign(cs1, cs2)
+    p1 = _contours_to_polygons(cs1, edge_encloses_higher=edge_sign)
+    p2 = _contours_to_polygons(cs2, edge_encloses_higher=edge_sign)
+
+    if not p2.empty:
+        if not unstructured and ctt["lon"].ndim == 1:
+            # Strict [-180, 180) guarantees x_west < 0 <= x_east
+            seam = box(lon_max - 180.0, -91.0, lon_min + 180.0, 91.0)
+            keep_mask = [g.relate_pattern(seam, "T********") for g in p2.geometry]
+            p2 = p2.loc[keep_mask].reset_index(drop=True)
+        else:
+            # Unstructured / 2-D curvilinear: Pass 1 boundary near ±180° is jagged
+            meridian = LineString([(0.0, -91.0), (0.0, 91.0)])
+            band = max(abs(lon_max - 180.0), abs(lon_min + 180.0), 2.0)
+            band_box = box(-band, -91.0, band, 91.0)
+            keep_inds: list[int] = []
+            for i, g in enumerate(p2.geometry):
+                if g.relate_pattern(meridian, "T********"):
+                    keep_inds.append(i)
+                elif g.intersects(band_box):
+                    if p1.empty:
+                        keep_inds.append(i)
+                    else:
+                        g_orig = split_antimeridian(affinity.translate(g, xoff=180.0))
+                        cand = p1.sindex.query(g_orig, predicate="intersects")
+                        if not any(p1.geometry.iloc[j].intersection(g_orig).area > 0 for j in cand):
+                            keep_inds.append(i)
+            p2 = p2.iloc[keep_inds].reset_index(drop=True)
+
+    # Apply convex hull while Pass 2 polygons are still continuous around x = 0°
+    if convex_hull:
+        if not p1.empty:
+            p1["geometry"] = p1.geometry.convex_hull
+        if not p2.empty:
+            p2["geometry"] = p2.geometry.convex_hull
+
+    if not p2.empty:
+        p2["geometry"] = gpd.GeoSeries(
+            [split_antimeridian(affinity.translate(g, xoff=180.0)) for g in p2.geometry],
+            crs="EPSG:4326",
+        )
+
+    if p1.empty:
+        polys = p2
+    elif p2.empty:
+        polys = p1
+    else:
+        polys = gpd.GeoDataFrame(
+            pd.concat([p1, p2], ignore_index=True),
+            geometry="geometry",
+            crs="EPSG:4326",
+        )
+
+    return polys.pipe(sort_ew).reset_index(drop=True)
+
+
 def _identify_one(
     ctt: xr.DataArray,
     *,
@@ -441,6 +684,10 @@ def _identify_one(
     convex_hull: bool = True,
     unstructured: bool | None = None,
     triangulation: Triangulation | None = None,
+    is_global: bool = False,
+    triangulation_shifted: Triangulation | None = None,
+    lon_bounds: tuple[float, float] | None = None,
+    antimeridian_half_width: float | None = None,
 ) -> geopandas.GeoDataFrame:
     """Identify clouds in 2-D cloud-top temperature data `ctt` (e.g. at a specific time)."""
 
@@ -454,27 +701,30 @@ def _identify_one(
         s_time = str(time.values[()])
     logger.info(f"identifying CEs in {name} at time {s_time}")
 
-    kws = dict(
+    if unstructured is None:
+        unstructured = ctt.ndim == 1
+
+    ctt_shifted: xr.DataArray | None = None
+    if is_global:
+        if lon_bounds is None:
+            lon_bounds = _check_lon_range(ctt)
+        ctt_shifted = _shift_lon_to_antimeridian(
+            ctt,
+            unstructured=unstructured,
+            half_width=antimeridian_half_width,
+        )
+
+    poly_kws = dict(
+        convex_hull=convex_hull,
         unstructured=unstructured,
         triangulation=triangulation,
-        closed_only=True,
+        is_global=is_global,
+        ctt_shifted=ctt_shifted,
+        triangulation_shifted=triangulation_shifted,
+        lon_bounds=lon_bounds,
     )
-    ce = (
-        contour(ctt, ctt_threshold, **kws)  # type: ignore[arg-type]
-        .pipe(_contours_to_polygons)
-        .pipe(sort_ew)
-        .reset_index(drop=True)
-    )
-    core = (
-        contour(ctt, ctt_core_threshold, **kws)  # type: ignore[arg-type]
-        .pipe(_contours_to_polygons)
-        .pipe(sort_ew)
-        .reset_index(drop=True)
-    )
-
-    if convex_hull:
-        ce["geometry"] = ce.geometry.convex_hull
-        core["geometry"] = core.geometry.convex_hull
+    ce = _identify_polygons(ctt, ctt_threshold, **poly_kws)  # type: ignore[arg-type]
+    core = _identify_polygons(ctt, ctt_core_threshold, **poly_kws)  # type: ignore[arg-type]
 
     if not size_filter:
         warnings.warn(
@@ -498,6 +748,7 @@ def identify(
     size_filter: bool = True,
     size_threshold: float = 4000,
     convex_hull: bool = True,
+    is_global: bool = False,
     parallel: bool = False,
 ) -> list[geopandas.GeoDataFrame]:
     """Identify clouds in 2-D (lat/lon) or 3-D (lat/lon + time) cloud-top temperature data `ctt`.
@@ -540,16 +791,25 @@ def identify(
 
         .. versionadded:: 0.2.0
            In v0.1.x it was not possible to disable convex hulling.
+    is_global
+        Whether `ctt` covers the globe in longitude (``[-180, 180)``).
+        When ``True``, a second shifted contouring pass is performed around the
+        antimeridian (``±180°``) and CEs crossing the antimeridian are split into
+        valid :class:`~shapely.MultiPolygon` geometries in ``[-180, 180]``.
+
+        .. versionadded:: 0.2.0
     parallel
         Identify in parallel along ``'time'`` dimension for 3-D `ctt` (requires `joblib`).
 
     Returns
     -------
-    ces : list of GeoDataFrame
+    :
         List of dataframes of CE polygons.
         Columns:
 
         - ``geometry`` -- geometry, the CE polygons
+          (:class:`~shapely.Polygon`, or :class:`~shapely.MultiPolygon` if split
+          across the antimeridian when ``is_global=True``)
         - ``area_km2`` -- float, area of the CE polygons (km²)
         - ``core`` -- geometry, the cold cores within each CE
           (:class:`~shapely.MultiPolygon`, :class:`~shapely.Polygon`, or ``None`` if no cores)
@@ -572,19 +832,46 @@ def identify(
         f"identifying CEs in {name} ({s_dims}), "
         f"ctt_threshold={ctt_threshold}, ctt_core_threshold={ctt_core_threshold}, "
         f"size_filter={size_filter}, size_threshold={size_threshold}, "
-        f"convex_hull={convex_hull}, "
+        f"convex_hull={convex_hull}, is_global={is_global}, "
         f"parallel={parallel}"
     )
 
     unstructured = (len(dims) == 2 and "time" in dims) or (len(dims) == 1)
     logger.debug(f"assuming unstructured={unstructured}")
 
+    lon_bounds: tuple[float, float] | None = None
+    antimeridian_half_width: float | None = None
+    if is_global:
+        lon_bounds = _check_lon_range(ctt)
+        antimeridian_half_width = _ANTIMERIDIAN_WINDOW_HALF_WIDTH
+        if not (0.0 < antimeridian_half_width <= 180.0):
+            raise ValueError(
+                f"`_ANTIMERIDIAN_WINDOW_HALF_WIDTH` must be in (0, 180], "
+                f"got {antimeridian_half_width!r}"
+            )
+
     triangulation = None
+    triangulation_shifted = None
     if unstructured:
         if ctt.lat.ndim == 1 and ctt.lon.ndim == 1:
             from matplotlib.tri import Triangulation
 
             triangulation = Triangulation(x=ctt.lon, y=ctt.lat)
+            if is_global:
+                assert antimeridian_half_width is not None
+                lon_arr = np.asarray(ctt.lon, dtype=float)
+                lat_arr = np.asarray(ctt.lat, dtype=float)
+                lon_s = np.where(lon_arr < 0.0, lon_arr + 180.0, lon_arr - 180.0)
+                if antimeridian_half_width < 180.0:
+                    mask = np.abs(lon_s) <= antimeridian_half_width
+                    if not np.any(mask):
+                        raise ValueError(
+                            "No grid points found within the antimeridian window "
+                            f"(±{antimeridian_half_width:g}° of ±180°); is the data actually global?"
+                        )
+                    lon_s = lon_s[mask]
+                    lat_arr = lat_arr[mask]
+                triangulation_shifted = Triangulation(x=lon_s, y=lat_arr)
         else:
             warnings.warn(
                 "detected unstructured data but not 1-D lat/lon "
@@ -602,6 +889,10 @@ def identify(
         convex_hull=convex_hull,
         unstructured=unstructured,
         triangulation=triangulation,
+        is_global=is_global,
+        triangulation_shifted=triangulation_shifted,
+        lon_bounds=lon_bounds,
+        antimeridian_half_width=antimeridian_half_width,
     )
 
     if (not unstructured and len(dims) == 2) or (unstructured and len(dims) == 1):
@@ -643,6 +934,19 @@ def identify(
     elif inds_empty:
         warnings.warn(f"No CEs identified for time steps: {inds_empty}", stacklevel=2)
     logger.info(f"identified CEs in {len(ces) - len(inds_empty)}/{len(ces)} time steps")
+
+    if is_global:
+        n_split = sum(int(ce.geom_type.eq("MultiPolygon").sum()) for ce in ces if not ce.empty)
+        if n_split:
+            warnings.warn(
+                f"{n_split} CE(s) cross the antimeridian and were split into MultiPolygons "
+                "in [-180, 180]. Planar GeoPandas operations (e.g. `.centroid`, `.convex_hull`, "
+                "`.buffer`) may behave unexpectedly on split geometries; see "
+                "`tams.util.centroid`, `tams.util.reunite_antimeridian`, and "
+                "`tams.util.split_antimeridian`.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     return ces
 
@@ -820,9 +1124,22 @@ def data_in_contours(
 
 
 def _project_geometry(s: geopandas.GeoSeries, *, dx: float) -> geopandas.GeoSeries:
-    crs0 = s.crs.to_string()
+    if dx == 0 or s.empty:
+        return s.copy()
 
-    return s.to_crs(crs="EPSG:32663").translate(xoff=dx).to_crs(crs0)
+    crs0 = s.crs.to_string()
+    projected = s.to_crs(crs="EPSG:32663").translate(xoff=dx)
+
+    # Half-circumference of WGS84 in EPSG:32663 (equidistant cylindrical): pi * a
+    x_max = 20037508.342789244
+    y_max = 10018754.171394622 * 1.05
+    bounds = projected.bounds
+    if (bounds["minx"] < -x_max).any() or (bounds["maxx"] > x_max).any():
+        projected = projected.apply(
+            lambda g: _wrap_x_bounds(g, x_max=x_max, y_max=y_max) if g is not None else g
+        )
+
+    return projected.to_crs(crs0)
 
 
 # TODO: test
@@ -1157,13 +1474,18 @@ class Ellipse(NamedTuple):
         return Blob(**self._asdict())
 
 
-def fit_ellipse(p: shapely.Polygon) -> Ellipse:
+def fit_ellipse(p: shapely.Polygon | shapely.MultiPolygon) -> Ellipse:
     """Fit ellipse to the exterior coordinates of the polygon.
+
+    If `p` is a :class:`~shapely.MultiPolygon` split across the antimeridian,
+    it is reunited via :func:`~tams.util.reunite_antimeridian` before fitting,
+    and the fitted center longitude is wrapped back into ``[-180, 180)``.
 
     Raises
     ------
     ValueError
-        If ``EllipseModel`` fitting reports failure.
+        If ``EllipseModel`` fitting reports failure, or if `p` is a
+        :class:`~shapely.MultiPolygon` that does not reunite into a single polygon.
 
     Notes
     -----
@@ -1174,7 +1496,16 @@ def fit_ellipse(p: shapely.Polygon) -> Ellipse:
        In v0.1, the fitted ellipse parameters were used to compute the eccentricity
        but not exposed.
     """
+    from shapely import Polygon
     from skimage.measure import EllipseModel
+
+    p_orig = p
+    p = reunite_antimeridian(p)
+    if not isinstance(p, Polygon):
+        raise ValueError(
+            "fit_ellipse expects a single Polygon "
+            "(or a MultiPolygon that reunites across the antimeridian)"
+        )
 
     xy = np.asarray(p.exterior.coords)
     assert xy.shape[1] == 2
@@ -1207,6 +1538,9 @@ def fit_ellipse(p: shapely.Polygon) -> Ellipse:
         assert isinstance(xc, float)
         assert isinstance(yc, float)
 
+    if p is not p_orig:
+        xc = ((xc + 180.0) % 360.0) - 180.0
+
     return Ellipse(
         center=(xc, yc),
         width=xhw * 2,
@@ -1215,7 +1549,7 @@ def fit_ellipse(p: shapely.Polygon) -> Ellipse:
     )
 
 
-def eccentricity(p: shapely.Polygon) -> float:
+def eccentricity(p: shapely.Polygon | shapely.MultiPolygon) -> float:
     """Compute the (first) eccentricity of the least-squares best-fit ellipse
     to the coordinates of the polygon's exterior.
 
@@ -1285,7 +1619,7 @@ def _classify_one(cs: geopandas.GeoDataFrame) -> str:
     area = time_groups[["area_km2", "area_core_km2"]].sum()
 
     # Get duration (time resolution of our CE data)
-    dt = time_groups["dtime"].apply(_the_unique)
+    dt = time_groups["dtime"].apply(the_unique)
     dur_tot = dt.sum()
 
     # Compute area-duration criteria
@@ -1296,7 +1630,7 @@ def _classify_one(cs: geopandas.GeoDataFrame) -> str:
     if dur_219_25k >= six_hours:  # organized
         # Compute ellipse eccentricity
         eps = time_groups[["geometry"]].apply(
-            lambda g: eccentricity(g.dissolve().geometry.convex_hull.iloc[0])
+            lambda g: eccentricity(reunite_antimeridian(g.dissolve().geometry.iloc[0]).convex_hull)
         )
         dur_eps = dt[eps <= 0.7].sum()
         if dur_235_50k >= six_hours and dur_eps >= six_hours:
@@ -1458,7 +1792,14 @@ def run(
                 message="__len__ for multi-part geometries is deprecated",
             )
             d["geometry"] = gpd.GeoSeries(
-                time_group[["geometry"]].apply(lambda g: MultiPolygon(g.geometry.values))
+                time_group[["geometry"]].apply(
+                    lambda g: MultiPolygon(
+                        itertools.chain.from_iterable(
+                            mp.geoms if isinstance(mp, MultiPolygon) else [mp]
+                            for mp in g.geometry.values
+                        )
+                    )
+                )
             )
             d["core"] = gpd.GeoSeries(
                 time_group[["core"]].apply(
@@ -1574,8 +1915,8 @@ def run(
     # setting first point as the `geometry`
 
     def f(g):
-        g.sort_values(by="time")  # should be already but just in case...
-        cen = g.geometry.to_crs("EPSG:32663").centroid.to_crs("EPSG:4326")
+        g = g.sort_values(by="time")  # should be already but just in case...
+        cen = centroid(g.geometry.iloc[[0, -1]])
         return gpd.GeoSeries({"first_centroid": cen.iloc[0], "last_centroid": cen.iloc[-1]})
 
     mcs_summary_points = gpd.GeoDataFrame(
