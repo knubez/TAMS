@@ -44,6 +44,17 @@
   ({pull}`106`).
 - `tams.util._the_unique` has been promoted to public ({func}`tams.util.the_unique`)
   with a new `dropna` option ({pull}`106`).
+- Default area calculations now use `'EPSG:6933'` (WGS 84 / NSIDC EASE-Grid 2.0 Global,
+  equal-area) instead of `'EPSG:32663'`, default MCS travel distance calculations in
+  {func}`tams.run` now use ellipsoidal geodesic distance via `pyproj.Geod`, and
+  {func}`tams.util.centroid` now defaults to the configured `area_method`
+  (falling back to `'EPSG:6933'` when `area_method='geodesic'`; {pull}`107`).
+  To reproduce v0.1.x area and distance behavior, use
+  `tams.set_options(area_method='EPSG:32663', distance_method='EPSG:32663')`.
+- {func}`tams.project` now performs a latitude-dependent zonal shift on the input
+  geometry's CRS ellipsoid for geographic CRSs (or planar _x_-translation for
+  projected CRSs) rather than a constant-longitude `'EPSG:32663'` shift
+  (independent of `area_method` / `distance_method`; {pull}`107`).
 
 ### New features
 
@@ -76,6 +87,11 @@
 - Antimeridian-aware geometry helpers {func}`tams.util.centroid`,
   {func}`tams.util.reunite_antimeridian`, and {func}`tams.util.split_antimeridian`
   have been added ({pull}`106`).
+- Area and distance calculation methods can now be configured globally or temporarily
+  via `area_method` and `distance_method` in {func}`tams.set_options` (accepting any
+  CRS recognized by GeoPandas/`pyproj`, `'geodesic'`, or optional `'spherely'`),
+  and accessed directly through {func}`tams.util.area` and {func}`tams.util.distance`
+  ({pull}`107`).
 
 [^split-lon]:
     Unlike periodic input grids (`[-180, 180)`), split polygon vertices

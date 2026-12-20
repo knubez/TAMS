@@ -10,15 +10,17 @@ from __future__ import annotations
 import functools
 import re
 import warnings
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
+from .options import OPTIONS
 from .util import (
-    _wrap_x_bounds,
+    area,
     centroid,
+    distance,
     get_logger,
     get_worker_logger,
     reunite_antimeridian,
@@ -288,6 +290,7 @@ def _contours_to_polygons(
     cs: geopandas.GeoDataFrame,
     *,
     edge_encloses_higher: bool | None = None,
+    area_method: Any = None,
 ) -> geopandas.GeoDataFrame:
     """Take the closed contours in `cs` (from :func:`contour`),
     which are :class:`~shapely.LineString`,
@@ -313,7 +316,7 @@ def _contours_to_polygons(
     cs = (
         cs.query("closed")
         .assign(contour=cs.geometry.apply(lambda r: Polygon(r)))
-        .assign(area_km2=lambda df: df.geometry.to_crs("EPSG:32663").area / 1e6)
+        .assign(area_km2=lambda df: area(df.geometry, method=area_method) / 1e6)
         .sort_values("area_km2")
         .reset_index(drop=True)
     )
@@ -371,6 +374,7 @@ def _size_filter(
     core: geopandas.GeoDataFrame,
     *,
     threshold: float = 4000,
+    area_method: Any = None,
 ) -> geopandas.GeoDataFrame:
     """Compute areas, associate core areas with cloud elements,
     filter based on size threshold,
@@ -386,8 +390,7 @@ def _size_filter(
     n0 = len(ce)
 
     # Drop small CEs (a CE with area < 4000 km2 can't have cold-core area of 4000)
-    ce["area_km2"] = ce.to_crs("EPSG:32663").area / 10**6
-    # ^ This crs is equidistant cylindrical
+    ce["area_km2"] = area(ce, method=area_method) / 1e6
     big_enough = ce.area_km2 >= threshold
     if not big_enough.empty:
         logger.info(
@@ -400,7 +403,7 @@ def _size_filter(
     # Note: This wasn't done in original TAMS, but here we are sometimes seeing
     # tiny core contours inside larger ones.
     individual_core_threshold = min(threshold, 10)  # km2
-    core["area_km2"] = core.to_crs("EPSG:32663").area / 10**6
+    core["area_km2"] = area(core, method=area_method) / 1e6
     big_enough = core.area_km2 >= individual_core_threshold
     if not big_enough.empty:
         logger.info(
@@ -430,7 +433,7 @@ def _size_filter(
     )
 
     # Drop CEs whose total cold-core area doesn't meet the threshold
-    ce["area_core_km2"] = (ce.core.to_crs("EPSG:32663").area / 10**6).fillna(0)
+    ce["area_core_km2"] = (area(ce.core, method=area_method) / 1e6).fillna(0)
     big_enough = ce.area_core_km2 >= threshold
     if not big_enough.empty:
         logger.info(
@@ -554,8 +557,10 @@ def _shift_lon_to_antimeridian(
 
 def _largest_contour_edge_sign(
     *css: geopandas.GeoDataFrame,
+    area_method: Any = None,
 ) -> bool | None:
     """Return ``encloses_higher`` of the largest closed contour across one or more contour frames."""
+    import geopandas as gpd
     from shapely import Polygon
 
     best_area = -1.0
@@ -566,12 +571,11 @@ def _largest_contour_edge_sign(
         closed = cs.query("closed")
         if closed.empty:
             continue
-        # shortcut: degree area matches current EPSG:32663 argmax but inflates near poles;
-        # upgrade alongside `_contours_to_polygons` when improving the area calculation
-        areas = [Polygon(r).area for r in closed.geometry]
+        polys = gpd.GeoSeries([Polygon(r) for r in closed.geometry], crs=closed.crs)
+        areas = area(polys, method=area_method).to_numpy()
         imax = int(np.argmax(areas))
         if areas[imax] > best_area:
-            best_area = areas[imax]
+            best_area = float(areas[imax])
             best_sign = bool(closed.iloc[imax].encloses_higher)
     return best_sign
 
@@ -587,6 +591,7 @@ def _identify_polygons(
     ctt_shifted: xr.DataArray | None = None,
     triangulation_shifted: Triangulation | None = None,
     lon_bounds: tuple[float, float] | None = None,
+    area_method: Any = None,
 ) -> geopandas.GeoDataFrame:
     """Contour `ctt` at `threshold` and convert to polygons, optionally handling the antimeridian."""
     import geopandas as gpd
@@ -601,7 +606,7 @@ def _identify_polygons(
     )
 
     if not is_global:
-        polys = _contours_to_polygons(cs1)
+        polys = _contours_to_polygons(cs1, area_method=area_method)
         if convex_hull and not polys.empty:
             polys["geometry"] = polys.geometry.convex_hull
         return polys.pipe(sort_ew).reset_index(drop=True)
@@ -618,9 +623,9 @@ def _identify_polygons(
     )
 
     # Infer edge sign jointly across Pass 1 and Pass 2 so neither pass flips on orphaned holes
-    edge_sign = _largest_contour_edge_sign(cs1, cs2)
-    p1 = _contours_to_polygons(cs1, edge_encloses_higher=edge_sign)
-    p2 = _contours_to_polygons(cs2, edge_encloses_higher=edge_sign)
+    edge_sign = _largest_contour_edge_sign(cs1, cs2, area_method=area_method)
+    p1 = _contours_to_polygons(cs1, edge_encloses_higher=edge_sign, area_method=area_method)
+    p2 = _contours_to_polygons(cs2, edge_encloses_higher=edge_sign, area_method=area_method)
 
     if not p2.empty:
         if not unstructured and ctt["lon"].ndim == 1:
@@ -688,6 +693,7 @@ def _identify_one(
     triangulation_shifted: Triangulation | None = None,
     lon_bounds: tuple[float, float] | None = None,
     antimeridian_half_width: float | None = None,
+    area_method: Any = None,
 ) -> geopandas.GeoDataFrame:
     """Identify clouds in 2-D cloud-top temperature data `ctt` (e.g. at a specific time)."""
 
@@ -722,9 +728,10 @@ def _identify_one(
         ctt_shifted=ctt_shifted,
         triangulation_shifted=triangulation_shifted,
         lon_bounds=lon_bounds,
+        area_method=area_method,
     )
-    ce = _identify_polygons(ctt, ctt_threshold, **poly_kws)  # type: ignore[arg-type]
-    core = _identify_polygons(ctt, ctt_core_threshold, **poly_kws)  # type: ignore[arg-type]
+    ce = _identify_polygons(ctt, ctt_threshold, **poly_kws)
+    core = _identify_polygons(ctt, ctt_core_threshold, **poly_kws)
 
     if not size_filter:
         warnings.warn(
@@ -735,7 +742,7 @@ def _identify_one(
         )
         size_threshold = 0
 
-    ce = _size_filter(ce, core, threshold=size_threshold)
+    ce = _size_filter(ce, core, threshold=size_threshold, area_method=area_method)
 
     return ce
 
@@ -823,7 +830,7 @@ def identify(
     :func:`contour`
         A lower-level and more general routine for producing shapes by contouring a threshold.
     """
-    # TODO: allowing specifying `crs`, `method`, shapely options (buffer, convex-hull), ...
+    # TODO: allowing specifying `method`, shapely options (buffer, convex-hull), ...
     dims = tuple(ctt.dims)
 
     s_dims = ", ".join(f"{d}: {n}" for d, n in ctt.sizes.items())
@@ -880,6 +887,7 @@ def identify(
                 stacklevel=2,
             )
 
+    area_method = OPTIONS["area_method"]
     f = functools.partial(
         _identify_one,
         ctt_threshold=ctt_threshold,
@@ -893,6 +901,7 @@ def identify(
         triangulation_shifted=triangulation_shifted,
         lon_bounds=lon_bounds,
         antimeridian_half_width=antimeridian_half_width,
+        area_method=area_method,
     )
 
     if (not unstructured and len(dims) == 2) or (unstructured and len(dims) == 1):
@@ -1124,29 +1133,79 @@ def data_in_contours(
 
 
 def _project_geometry(s: geopandas.GeoSeries, *, dx: float) -> geopandas.GeoSeries:
+    import geopandas as gpd
+    import shapely
+    from shapely import MultiPolygon, Point, Polygon
+
     if dx == 0 or s.empty:
         return s.copy()
 
-    crs0 = s.crs.to_string()
-    projected = s.to_crs(crs="EPSG:32663").translate(xoff=dx)
+    if s.crs is not None and not s.crs.is_geographic:
+        return s.translate(xoff=dx)
 
-    # Half-circumference of WGS84 in EPSG:32663 (equidistant cylindrical): pi * a
-    x_max = 20037508.342789244
-    y_max = 10018754.171394622 * 1.05
-    bounds = projected.bounds
-    if (bounds["minx"] < -x_max).any() or (bounds["maxx"] > x_max).any():
-        projected = projected.apply(
-            lambda g: _wrap_x_bounds(g, x_max=x_max, y_max=y_max) if g is not None else g
+    if s.crs is not None:
+        geod = s.crs.get_geod()
+    else:
+        from pyproj import Geod
+
+        geod = Geod(ellps="WGS84")
+    a = geod.a
+    es = geod.es
+
+    def _shift_coords(coords: np.ndarray) -> np.ndarray:
+        out = coords.copy()
+        lat_rad = np.deg2rad(out[:, 1])
+        cos_lat = np.cos(lat_rad)
+        sin_lat = np.sin(lat_rad)
+        n_rad = a / np.sqrt(1.0 - es * sin_lat**2)
+        r_par = n_rad * cos_lat
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dlon_deg = np.where(r_par > 1e-6, np.rad2deg(dx / r_par), 0.0)
+        out[:, 0] += dlon_deg
+        return out
+
+    orig_bounds = s.bounds
+    orig_in_180 = not bool(
+        (orig_bounds["minx"] < -180.0).any() or (orig_bounds["maxx"] > 180.0).any()
+    )
+
+    geoms = [reunite_antimeridian(g) if isinstance(g, MultiPolygon) else g for g in s.geometry]
+    shifted = gpd.GeoSeries(
+        shapely.transform(geoms, _shift_coords),
+        index=s.index,
+        crs=s.crs,
+    )
+
+    bounds = shifted.bounds
+    if orig_in_180 and ((bounds["minx"] < -180.0).any() or (bounds["maxx"] > 180.0).any()):
+
+        def _wrap_geom(g):
+            if g is None or g.is_empty:
+                return g
+            if isinstance(g, (Polygon, MultiPolygon)):
+                return split_antimeridian(g)
+            if isinstance(g, Point):
+                return Point(((g.x + 180.0) % 360.0) - 180.0, g.y)
+            return g
+
+        shifted = gpd.GeoSeries(
+            [_wrap_geom(g) for g in shifted.geometry],
+            index=s.index,
+            crs=s.crs,
         )
 
-    return projected.to_crs(crs0)
-
-
-# TODO: test
+    return shifted
 
 
 def project(df: geopandas.GeoDataFrame, *, u: float = 0, dt: float = 3600):
-    """Project the coordinates by `u` * `dt` meters in the *x* direction.
+    """Project the coordinates by `u` * `dt` meters in the *x* (zonal) direction.
+
+    For geographic CRSs (such as ``'EPSG:4326'``), each vertex is shifted along
+    its parallel on the CRS's ellipsoid by
+    ``dx / (N(lat) * cos(lat))`` radians, preserving ellipsoidal area and
+    wrapping geometries cleanly across the antimeridian (``±180°``).
+    For projected CRSs, geometries are translated by `u` * `dt` in projected
+    *x* units.
 
     Parameters
     ----------
@@ -1156,6 +1215,13 @@ def project(df: geopandas.GeoDataFrame, *, u: float = 0, dt: float = 3600):
         Speed [m s-1].
     dt
         Time [s]. Default: one hour.
+
+    Notes
+    -----
+    .. versionchanged:: 0.2.0
+       Zonal displacement on geographic CRSs now accounts for latitude on the
+       CRS ellipsoid instead of applying a constant-longitude shift via
+       ``EPSG:32663``.
     """
     dx = u * dt
     new_geometry = _project_geometry(df.geometry, dx=dx)
@@ -1175,9 +1241,8 @@ def overlap(a: geopandas.GeoDataFrame, b: geopandas.GeoDataFrame, *, norm: str =
         Area to use to normalize the overlap to a fraction.
     """
     # TODO: test(s) for the different `norm` options
-    s_crs_area = "EPSG:32663"
-    area_a = a.to_crs(s_crs_area).area
-    area_b = b.to_crs(s_crs_area).area
+    area_a = area(a)
+    area_b = area(b)
 
     res = {}
     for i in range(len(a)):
@@ -1193,7 +1258,7 @@ def overlap(a: geopandas.GeoDataFrame, b: geopandas.GeoDataFrame, *, norm: str =
             inter = b.intersection(a_i_poly)
         inter = inter[~inter.is_empty]
 
-        ov = inter.to_crs(s_crs_area).area
+        ov = area(inter)
 
         if norm == "a":
             area_norm = area_a.iloc[i]
@@ -1933,10 +1998,7 @@ def run(
     )
 
     mcs_summary_points["distance_km"] = (
-        mcs_summary_points.first_centroid.to_crs("EPSG:32663").distance(
-            mcs_summary_points.last_centroid.to_crs("EPSG:32663")
-        )
-        / 10**3
+        distance(mcs_summary_points.first_centroid, mcs_summary_points.last_centroid) / 1e3
     ).astype("Float64")
 
     mcs_summary = (

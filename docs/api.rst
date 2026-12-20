@@ -301,7 +301,9 @@ Geometry:
 .. autosummary::
    :toctree: api/
 
+   area
    centroid
+   distance
    reunite_antimeridian
    split_antimeridian
    sort_ew

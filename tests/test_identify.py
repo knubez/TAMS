@@ -229,7 +229,7 @@ def test_contours_to_shields_auto_edge(rem, rev, num):
     assert cs.encloses_higher.sum() == len(cs) // 2 + int(is_odd and inner_ccw)
 
     el = tams.core._contours_to_polygons(cs)
-    assert el.to_crs("EPSG:32663").area.is_monotonic_increasing
+    assert tams.util.area(el).is_monotonic_increasing
     assert len(el) == len(cs) // 2 + int(is_odd)
     if is_even:
         assert el.geometry.interiors.str.len().eq(1).all()
@@ -368,12 +368,12 @@ def test_identify_antimeridian_idealized_blob(convex_hull):
     for u in (-10, 0, 10):
         proj = tams.project(ce_am, u=u)
         assert proj.is_valid.all()
-        proj_area = proj.to_crs("EPSG:32663").area.iloc[0] / 1e6
-        assert proj_area == pytest.approx(ce_am.area_km2.iloc[0], rel=1e-6)
+        proj_area = tams.util.area(proj).iloc[0] / 1e6
+        assert proj_area == pytest.approx(ce_am.area_km2.iloc[0], rel=1e-5)
 
-    # Antimeridian-aware centroid (default EPSG:32663 and crs=None/"none")
-    for crs in ("EPSG:32663", None, "none"):
-        cen = tams.util.centroid(ce_am, crs=crs)
+    # Antimeridian-aware centroid (default, explicit CRSs, geodesic fallback, and "none")
+    for method in (None, "EPSG:6933", "EPSG:32663", "geodesic", "none"):
+        cen = tams.util.centroid(ce_am, method=method)
         assert cen.crs == ce_am.crs
         assert abs(cen.x.iloc[0]) == pytest.approx(180.0, abs=1e-2)
         assert cen.y.iloc[0] == pytest.approx(0.0, abs=1e-2)
@@ -486,3 +486,123 @@ def test_classify_antimeridian_mcc():
     tracked = tams.track([ce0.copy() for _ in times], times)
     classified = tams.classify(tracked)
     assert (classified["mcs_class"] == "MCC").all()
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_identify_respects_area_method_option(parallel):
+    from tams.idealized import Blob, Field, Sim
+
+    # Blob at 45°N where EPSG:32663 inflates area by ~41% vs EPSG:6933 / geodesic
+    sim = Sim(
+        Field(
+            Blob(center=(10, 45), width=4, height=4, depth=30),
+            lat=(38, 52, 29),
+            lon=(2, 18, 33),
+        )
+    ).advance(1)
+    ctt = sim.to_xarray()
+
+    with tams.set_options(area_method="EPSG:6933"):
+        ce_6933 = tams.identify(ctt, parallel=parallel)[0]
+    with tams.set_options(area_method="geodesic"):
+        ce_geod = tams.identify(ctt, parallel=parallel)[0]
+    with tams.set_options(area_method="EPSG:32663"):
+        ce_32663 = tams.identify(ctt, parallel=parallel)[0]
+
+    assert len(ce_6933) == len(ce_geod) == len(ce_32663) == 1
+    assert ce_6933.area_km2.iloc[0] == pytest.approx(ce_geod.area_km2.iloc[0], rel=1e-4)
+    assert ce_32663.area_km2.iloc[0] > 1.35 * ce_6933.area_km2.iloc[0]
+
+
+def test_overlap_respects_area_method_option():
+    import geopandas as gpd
+
+    # Two boxes spanning 0° to 60°N: northern half has less true area than southern half,
+    # whereas EPSG:32663 gives them equal area (0.5 overlap fraction).
+    full = gpd.GeoDataFrame(geometry=[shapely.box(0, 0, 10, 60)], crs="EPSG:4326")
+    north = gpd.GeoDataFrame(geometry=[shapely.box(0, 30, 10, 60)], crs="EPSG:4326")
+
+    with tams.set_options(area_method="EPSG:32663"):
+        ov_32663 = tams.overlap(full, north, norm="a")[0][0]
+    with tams.set_options(area_method="EPSG:6933"):
+        ov_6933 = tams.overlap(full, north, norm="a")[0][0]
+    with tams.set_options(area_method="geodesic"):
+        ov_geod = tams.overlap(full, north, norm="a")[0][0]
+
+    assert ov_32663 == pytest.approx(0.5, rel=1e-3)
+    # 4-vertex 10°-wide boxes differ slightly (~0.2%) between parallel (EPSG:6933) and geodesic edges
+    assert ov_6933 == pytest.approx(ov_geod, rel=5e-3)
+    assert ov_6933 < 0.45
+
+
+@pytest.mark.parametrize("lat_c", [0.0, 30.0, 45.0])
+def test_project_ellipsoidal_zonal_shift(lat_c):
+    import geopandas as gpd
+
+    from tams.idealized import Blob
+
+    gdf = gpd.GeoDataFrame(
+        geometry=[Blob(center=(10.0, lat_c), width=4, height=3, angle=15).polygon],
+        crs="EPSG:4326",
+    )
+    u, dt = 25.0, 3600.0 * 4  # 360 km east
+    dx = u * dt
+
+    proj = tams.project(gdf, u=u, dt=dt)
+    assert proj.is_valid.all()
+    assert proj.crs == gdf.crs
+
+    # True geodesic displacement of centroid matches dx at all latitudes
+    c0 = tams.util.centroid(gdf)
+    c1 = tams.util.centroid(proj)
+    dist = tams.util.distance(c0, c1, method="geodesic").iloc[0]
+    assert dist == pytest.approx(dx, rel=1e-3)
+
+    # Longitude shift increases with latitude (~1/cos(lat))
+    dlon = c1.x.iloc[0] - c0.x.iloc[0]
+    assert dlon > 0
+    if lat_c == 45.0:
+        assert dlon > 4.2  # ~4.57° at 45°N vs ~3.23° at 0°
+
+    # Ellipsoidal area is preserved
+    a0 = tams.util.area(gdf, method="geodesic").iloc[0]
+    a1 = tams.util.area(proj, method="geodesic").iloc[0]
+    assert a1 == pytest.approx(a0, rel=1e-4)
+
+
+def test_project_edge_cases():
+    import geopandas as gpd
+
+    empty = gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
+    assert tams.project(empty, u=10).empty
+
+    gdf = gpd.GeoDataFrame(geometry=[shapely.box(0, 0, 2, 2)], crs="EPSG:4326")
+    same = tams.project(gdf, u=0)
+    assert same.geometry.iloc[0].equals(gdf.geometry.iloc[0])
+
+    # Projected input CRS falls back to planar x-translation
+    gdf_proj = gdf.to_crs("EPSG:6933")
+    shifted_proj = tams.project(gdf_proj, u=10, dt=1000)
+    assert shifted_proj.crs == gdf_proj.crs
+    assert shifted_proj.bounds.minx.iloc[0] == pytest.approx(
+        gdf_proj.bounds.minx.iloc[0] + 10_000.0
+    )
+
+    # Regional [0, 360) polygons already past 180° stay in [0, 360) instead of wrapping to [-180, 180]
+    gdf_360 = gpd.GeoDataFrame(geometry=[shapely.box(190.0, 0.0, 194.0, 4.0)], crs="EPSG:4326")
+    shifted_360 = tams.project(gdf_360, u=10, dt=3600)
+    assert shifted_360.bounds.minx.iloc[0] > 190.0
+    assert shifted_360.bounds.maxx.iloc[0] > 194.0
+
+    # None or empty rows must not disable antimeridian wrapping for other rows
+    gdf_with_null = gpd.GeoDataFrame(
+        geometry=[shapely.box(178.0, 0.0, 180.0, 2.0), None, shapely.Polygon()],
+        crs="EPSG:4326",
+    )
+    shifted_null = tams.project(gdf_with_null, u=20, dt=3600)
+    assert shifted_null.geometry.iloc[0].geom_type == "MultiPolygon"
+    assert shifted_null.geometry.iloc[0].is_valid
+    coords = shapely.get_coordinates(shifted_null.geometry.iloc[0])
+    assert (coords[:, 0] >= -180.0).all() and (coords[:, 0] <= 180.0).all()
+    assert shifted_null.geometry.iloc[1] is None
+    assert shifted_null.geometry.iloc[2].is_empty

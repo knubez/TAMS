@@ -14,13 +14,11 @@ import os
 import sys
 import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 if TYPE_CHECKING:
-    from typing import Any
-
     import geopandas
     import pandas
     import shapely
@@ -137,10 +135,298 @@ def split_antimeridian(
     return _wrap_x_bounds(geom, x_max=180.0, y_max=91.0)
 
 
+def _import_spherely():
+    try:
+        import spherely
+    except ImportError as e:
+        raise RuntimeError(
+            "The optional `spherely` package (>=0.1) is required when using method='spherely'."
+        ) from e
+    return spherely
+
+
+def _to_geographic(s: geopandas.GeoSeries) -> geopandas.GeoSeries:
+    if s.crs is None:
+        raise ValueError("Input geometries must have a CRS set for this calculation")
+    if not s.crs.is_geographic:
+        return s.to_crs(s.crs.geodetic_crs)
+    return s
+
+
+def _missing_and_empty(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    import shapely
+
+    missing = shapely.is_missing(arr)
+    empty = np.zeros(len(arr), dtype=bool)
+    empty[~missing] = shapely.is_empty(arr[~missing])
+    return missing, empty
+
+
+def _crs_central_meridian(crs: Any) -> float:
+    from pyproj import CRS
+
+    c = CRS.from_user_input(crs)
+    if c.coordinate_operation is not None:
+        for p in c.coordinate_operation.params:
+            name = p.name.lower()
+            if "longitude" in name and ("origin" in name or "center" in name):
+                return float(p.value)
+    return 0.0
+
+
+def _geodesic_area_pyproj(s: geopandas.GeoSeries) -> np.ndarray:
+    """Compute ellipsoidal geodesic polygon areas (m²) via ``pyproj.Geod``."""
+    import itertools
+
+    import shapely
+
+    geod = s.crs.get_geod()
+    arr = s.to_numpy()
+    parts, index = shapely.get_parts(arr, return_index=True)
+    is_multi = shapely.get_type_id(parts) >= shapely.GeometryType.MULTIPOINT
+    while is_multi.any():
+        sub_parts, sub_index = shapely.get_parts(parts[is_multi], return_index=True)
+        parts = np.concatenate([parts[~is_multi], sub_parts])
+        index = np.concatenate([index[~is_multi], index[is_multi][sub_index]])
+        is_multi = shapely.get_type_id(parts) >= shapely.GeometryType.MULTIPOINT
+
+    is_polygon = shapely.get_type_id(parts) == shapely.GeometryType.POLYGON
+    polygon_index = index[is_polygon]
+    rings, ring_polygon = shapely.get_rings(parts[is_polygon], return_index=True)
+    if len(rings) == 0:
+        out = np.zeros(len(arr), dtype="float64")
+        out[shapely.is_missing(arr)] = np.nan
+        return out
+
+    coords, ring_coords = shapely.get_coordinates(rings, return_index=True)
+
+    ring_start = np.r_[0, np.cumsum(np.bincount(ring_coords, minlength=len(rings)))]
+    ring_area = np.zeros(len(rings), dtype="float64")
+    for i, (start, end) in enumerate(itertools.pairwise(ring_start)):
+        lons, lats = coords[start:end, 0], coords[start:end, 1]
+        ring_area[i] = abs(geod.polygon_area_perimeter(lons, lats)[0])
+
+    is_exterior = np.ones(len(rings), dtype=bool)
+    is_exterior[1:] = ring_polygon[1:] != ring_polygon[:-1]
+    polygon_area = np.bincount(
+        ring_polygon,
+        weights=np.where(is_exterior, ring_area, -ring_area),
+        minlength=len(polygon_index),
+    )
+
+    res = np.bincount(polygon_index, weights=polygon_area, minlength=len(arr)).astype(
+        "float64", copy=False
+    )
+    res[shapely.is_missing(arr)] = np.nan
+    return res
+
+
+def area(
+    g: geopandas.GeoDataFrame | geopandas.GeoSeries,
+    *,
+    method: Any = None,
+) -> pandas.Series:
+    """Compute areas of geometries in `g` (units: m²).
+
+    By default, uses the current ``area_method`` option (defaults to
+    ``'EPSG:6933'``, WGS 84 / NSIDC EASE-Grid 2.0 Global, equal-area;
+    see :func:`tams.set_options`).
+
+    Parameters
+    ----------
+    g
+        GeoDataFrame or GeoSeries of geometries.
+    method : str, int, or pyproj.CRS, optional
+        Override the ``area_method`` option for this call.
+        Accepts any CRS accepted by :meth:`pyproj.crs.CRS.from_user_input`
+        (meter-based projected CRS expected), ``'geodesic'`` (ellipsoidal
+        geodesic on the CRS ellipsoid via GeoPandas ``geodesic_calculation``
+        when available or :class:`pyproj.Geod`), or ``'spherely'``
+        (spherical area via the optional `spherely` package).
+
+    Returns
+    -------
+    :
+        Series of areas in m² (or projected CRS squared units) with the same
+        index as `g`. Missing geometries yield ``NaN``.
+
+    Notes
+    -----
+    .. versionadded:: 0.2.0
+    """
+    import geopandas as gpd
+    import pandas as pd
+    import shapely
+
+    from .options import _resolve_geo_method
+
+    s = g.geometry if isinstance(g, gpd.GeoDataFrame) else g
+    if s.empty:
+        return pd.Series([], index=s.index, dtype="float64")
+
+    m = _resolve_geo_method(method, kind="area")
+
+    if m == "geodesic":
+        s_geo = _to_geographic(s)
+        if getattr(gpd.options, "geodesic_calculation", False):
+            return s_geo.area.astype("float64", copy=False)
+        return pd.Series(_geodesic_area_pyproj(s_geo), index=s.index, dtype="float64")
+
+    if m == "spherely":
+        spherely = _import_spherely()
+        s_geo = _to_geographic(s)
+        arr = s_geo.to_numpy()
+        missing, empty = _missing_and_empty(arr)
+        valid = ~(missing | empty)
+
+        out = np.zeros(len(arr), dtype="float64")
+        out[missing] = np.nan
+        if valid.any():
+            geogs = spherely.from_wkb(shapely.to_wkb(arr[valid]))
+            out[valid] = spherely.area(geogs)
+        return pd.Series(out, index=s.index, dtype="float64")
+
+    return s.to_crs(m).area
+
+
+def distance(
+    a: geopandas.GeoDataFrame | geopandas.GeoSeries,
+    b: geopandas.GeoDataFrame | geopandas.GeoSeries | shapely.Geometry,
+    *,
+    method: Any = None,
+    align: bool = True,
+) -> pandas.Series:
+    """Compute elementwise distances between geometries in `a` and `b` (units: m).
+
+    By default, uses the current ``distance_method`` option (defaults to
+    ``'geodesic'``, ellipsoidal geodesic via :class:`pyproj.Geod`;
+    see :func:`tams.set_options`).
+    If ``distance_method`` is ``None``, the current ``area_method`` is used.
+
+    Parameters
+    ----------
+    a
+        GeoDataFrame or GeoSeries of geometries.
+    b : GeoDataFrame, GeoSeries, or Shapely geometry
+        Other geometries (or a single Shapely geometry to broadcast against `a`).
+    method : str, int, or pyproj.CRS, optional
+        Override the ``distance_method`` option for this call.
+        Accepts ``'geodesic'`` (ellipsoidal geodesic via :class:`pyproj.Geod`;
+        currently supports :class:`~shapely.Point` geometries only),
+        ``'spherely'`` (spherical distance via the optional `spherely` package),
+        or any CRS accepted by :meth:`pyproj.crs.CRS.from_user_input`.
+    align
+        If ``True`` (default) and `b` is a GeoDataFrame or GeoSeries, align `a`
+        and `b` on their indices before computing distances (matching
+        :meth:`geopandas.GeoSeries.distance`).
+
+    Returns
+    -------
+    :
+        Series of distances in meters (or projected CRS units).
+        Missing or empty geometries yield ``NaN``.
+
+    Notes
+    -----
+    .. versionadded:: 0.2.0
+    """
+    import geopandas as gpd
+    import pandas as pd
+    import shapely
+
+    from .options import _resolve_geo_method
+
+    sa = a.geometry if isinstance(a, gpd.GeoDataFrame) else a
+    b_is_series = isinstance(b, (gpd.GeoDataFrame, gpd.GeoSeries))
+    sb: geopandas.GeoSeries | None = None
+    if b_is_series:
+        sb = b.geometry if isinstance(b, gpd.GeoDataFrame) else b
+        if align:
+            sa, sb = sa.align(sb)
+        elif len(sa) != len(sb):
+            raise ValueError(f"Lengths must match when `align=False` (got {len(sa)} and {len(sb)})")
+
+    if sa.empty:
+        return pd.Series([], index=sa.index, dtype="float64")
+
+    m = _resolve_geo_method(method, kind="distance")
+
+    if not b_is_series and (b is None or b.is_empty):
+        return pd.Series(np.nan, index=sa.index, dtype="float64")
+
+    if m in {"geodesic", "spherely"}:
+        sa_geo = _to_geographic(sa)
+        arr_a = sa_geo.to_numpy()
+        bad_a = np.logical_or(*_missing_and_empty(arr_a))
+
+        if sb is not None:
+            sb_geo = _to_geographic(sb)
+            if sb_geo.crs != sa_geo.crs:
+                sb_geo = sb_geo.to_crs(sa_geo.crs)
+            arr_b = sb_geo.to_numpy()
+            bad_b = np.logical_or(*_missing_and_empty(arr_b))
+            valid = ~(bad_a | bad_b)
+            b_geom = None
+        else:
+            b_geom = (
+                b
+                if sa.crs.is_geographic
+                else gpd.GeoSeries([b], crs=sa.crs).to_crs(sa_geo.crs).iloc[0]
+            )
+            arr_b = None
+            valid = ~bad_a
+
+        out = np.full(len(arr_a), np.nan, dtype="float64")
+        if m == "geodesic":
+            non_point_msg = (
+                "Geodesic distance currently supports Point geometries only; "
+                "use a projected CRS or method='spherely' for other geometry types."
+            )
+            if valid.any():
+                va = arr_a[valid]
+                vb = arr_b[valid] if arr_b is not None else np.array([b_geom], dtype=object)
+                if not (
+                    (shapely.get_type_id(va) == shapely.GeometryType.POINT).all()
+                    and (shapely.get_type_id(vb) == shapely.GeometryType.POINT).all()
+                ):
+                    raise NotImplementedError(non_point_msg)
+                x1, y1 = shapely.get_x(va), shapely.get_y(va)
+                if arr_b is not None:
+                    x2, y2 = shapely.get_x(vb), shapely.get_y(vb)
+                else:
+                    x2 = np.full(va.shape, float(shapely.get_x(b_geom)), dtype="float64")
+                    y2 = np.full(va.shape, float(shapely.get_y(b_geom)), dtype="float64")
+                geod = sa_geo.crs.get_geod()
+                if len(va) == 1:
+                    _, _, dist = geod.inv(float(x1[0]), float(y1[0]), float(x2[0]), float(y2[0]))
+                else:
+                    _, _, dist = geod.inv(x1, y1, x2, y2)
+                out[valid] = dist
+            elif b_geom is not None and shapely.get_type_id(b_geom) != shapely.GeometryType.POINT:
+                raise NotImplementedError(non_point_msg)
+        else:
+            spherely = _import_spherely()
+            if valid.any():
+                ga = spherely.from_wkb(shapely.to_wkb(arr_a[valid]))
+                gb = (
+                    spherely.from_wkb(shapely.to_wkb(arr_b[valid]))
+                    if arr_b is not None
+                    else spherely.from_wkb(shapely.to_wkb(b_geom))
+                )
+                out[valid] = spherely.distance(ga, gb)
+
+        return pd.Series(out, index=sa.index, dtype="float64")
+
+    if sb is not None:
+        return sa.to_crs(m).distance(sb.to_crs(m), align=align)
+    b_proj = gpd.GeoSeries([b], crs=sa.crs).to_crs(m).iloc[0]
+    return sa.to_crs(m).distance(b_proj)
+
+
 def centroid(
     g: geopandas.GeoDataFrame | geopandas.GeoSeries,
     *,
-    crs: str | None = "EPSG:32663",
+    method: Any = None,
 ) -> geopandas.GeoSeries:
     """Compute antimeridian-aware centroids of geometries in `g`.
 
@@ -152,10 +438,14 @@ def centroid(
     ----------
     g
         GeoDataFrame or GeoSeries of geometries.
-    crs
-        Projected CRS to compute centroids in before transforming back to `g.crs`.
-        Default is ``'EPSG:32663'`` (WGS 84 / World Equidistant Cylindrical).
-        Pass ``None`` or ``'none'`` to compute centroids directly in `g.crs`
+    method : str, int, or pyproj.CRS, optional
+        Projected CRS or method used to compute centroids before transforming
+        back to `g.crs`.
+        By default (``None``), uses the current ``area_method`` option
+        (defaults to ``'EPSG:6933'``; see :func:`tams.set_options`); when
+        ``'geodesic'``, falls back to ``'EPSG:6933'`` (global equal-area),
+        and when ``'spherely'``, uses ``spherely.centroid``.
+        Pass ``'none'`` to compute centroids directly in `g.crs`
         without reprojecting (suppressing GeoPandas' geographic-CRS warning).
 
     Returns
@@ -168,13 +458,41 @@ def centroid(
     .. versionadded:: 0.2.0
     """
     import geopandas as gpd
+    import shapely
     from shapely import Point, affinity
+
+    from .options import _resolve_geo_method
 
     s = g.geometry if isinstance(g, gpd.GeoDataFrame) else g
     if s.empty:
         return gpd.GeoSeries([], index=s.index, crs=s.crs)
 
-    skip_crs = crs is None or (isinstance(crs, str) and crs.lower() == "none")
+    skip_crs = isinstance(method, str) and method.lower() == "none"
+    crs: Any = None
+    if not skip_crs:
+        crs = _resolve_geo_method(method, kind="area")
+        if crs == "geodesic":
+            crs = "EPSG:6933"
+        elif crs == "spherely":
+            spherely = _import_spherely()
+            crs0 = s.crs
+            s_geo = _to_geographic(s)
+            arr = s_geo.to_numpy()
+            missing, empty = _missing_and_empty(arr)
+            valid = ~(missing | empty)
+
+            out = np.empty(len(arr), dtype=object)
+            out[missing] = None
+            out[empty] = Point()
+            if valid.any():
+                geogs = spherely.from_wkb(shapely.to_wkb(arr[valid]))
+                cen_geogs = spherely.centroid(geogs)
+                out[valid] = shapely.points(
+                    spherely.get_x(cen_geogs),
+                    spherely.get_y(cen_geogs),
+                )
+            cen = gpd.GeoSeries(out, index=s.index, crs=s_geo.crs)
+            return cen.to_crs(crs0) if crs0 is not None and crs0 != s_geo.crs else cen
 
     if s.crs is not None and not s.crs.is_geographic:
         return s.centroid if skip_crs else s.to_crs(crs).centroid.to_crs(s.crs)
@@ -182,6 +500,7 @@ def centroid(
     reunited_list = [reunite_antimeridian(geom) if geom is not None else None for geom in s]
     is_reunited = [r is not orig for r, orig in zip(reunited_list, s)]
 
+    shift_x = 0.0
     if skip_crs:
         with warnings.catch_warnings():
             warnings.filterwarnings(
@@ -195,16 +514,18 @@ def centroid(
         if not any(is_reunited):
             return s.to_crs(crs).centroid.to_crs(crs0)
 
-        # Shift reunited geometries by -180° so ±180° sits at 0° before projecting,
-        # avoiding PROJ longitude wrapping at ±180°.
+        # Shift reunited geometries by -180° when the projection's central meridian is near 0°
+        # so ±180° sits at 0° before projecting (avoiding PROJ longitude wrapping at ±180°).
+        # Skip the shift for ±180°-centered CRSs where 180° is already the central meridian.
+        shift_x = -180.0 if abs(_crs_central_meridian(crs)) <= 90.0 else 0.0
         work = [
-            affinity.translate(r, xoff=-180.0) if flag else r
+            affinity.translate(r, xoff=shift_x) if (flag and shift_x != 0.0) else r
             for r, flag in zip(reunited_list, is_reunited)
         ]
         cen = gpd.GeoSeries(work, index=s.index, crs=crs0).to_crs(crs).centroid.to_crs(crs0)
 
     if any(is_reunited):
-        xoff = 180.0 if not skip_crs else 0.0
+        xoff = -shift_x
         cen = gpd.GeoSeries(
             [
                 (
@@ -224,7 +545,11 @@ def centroid(
 def sort_ew(cs: geopandas.GeoDataFrame) -> geopandas.GeoDataFrame:
     """Sort the frame east to west descending, using the centroid lon value."""
     # TODO: optional reset_index ?
-    return cs.assign(x=centroid(cs, crs=None).x).sort_values("x", ascending=False).drop(columns="x")
+    return (
+        cs.assign(x=centroid(cs, method="none").x)
+        .sort_values("x", ascending=False)
+        .drop(columns="x")
+    )
 
 
 def cmap_section(
@@ -419,7 +744,7 @@ def plot_tracked(
 
         # Label blobs with assigned ID
         if label == "id":
-            cen = centroid(g, crs=None)
+            cen = centroid(g, method="none")
             for id_, x, y in zip(g.mcs_id, cen.x, cen.y):
                 ax.text(x, y, id_, **text_kwargs)  # type: ignore[arg-type]
 
