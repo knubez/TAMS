@@ -55,6 +55,10 @@
   geometry's CRS ellipsoid for geographic CRSs (or planar _x_-translation for
   projected CRSs) rather than a constant-longitude `'EPSG:32663'` shift
   (independent of `area_method` / `distance_method`; {pull}`107`).
+- The eccentricity calculation ({func}`tams.eccentricity`)
+  now fits the ellipse in a local WGS 84 Azimuthal Equidistant projection (`method='aeqd'`)
+  centered on the polygon rather than raw `(lon, lat)` degrees,
+  avoiding latitude distortion (pass `method='none'` for v0.1 planar behavior; {pull}`107`).
 
 ### New features
 

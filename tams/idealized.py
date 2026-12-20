@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from matplotlib.patches import Ellipse
     from shapely import LinearRing, Polygon
 
+    import tams
+
 
 class Blob:
     """An elliptical blob that can be used to represent a cloud element
@@ -89,6 +91,38 @@ class Blob:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(center={self.center}, width={self.width}, height={self.height}, angle={self.angle})"
+
+    @classmethod
+    def from_ellipse(cls, ell: tams.Ellipse, **kwargs) -> Self:
+        """Create a :class:`Blob` from a :class:`~tams.Ellipse`.
+
+        Only supported when ``ell.crs`` is ``None`` or geographic
+        (i.e. parameters are in degrees).
+
+        Parameters
+        ----------
+        ell
+            Ellipse parameters (e.g. from :func:`tams.fit_ellipse` with ``method='none'``).
+        **kwargs
+            Additional keyword arguments passed to :class:`Blob`
+            (e.g. `depth`, `tendency`).
+        """
+        if ell.crs is not None:
+            from pyproj import CRS
+
+            if not CRS.from_user_input(ell.crs).is_geographic:
+                raise ValueError(
+                    "Cannot create a Blob from a projected Ellipse "
+                    "(expected `ell.crs` to be None or geographic)."
+                )
+
+        return cls(
+            center=ell.center,
+            width=ell.width,
+            height=ell.height,
+            angle=ell.angle,
+            **kwargs,
+        )
 
     @property
     def polygon(self) -> Polygon:

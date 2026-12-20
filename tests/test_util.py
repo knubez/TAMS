@@ -339,6 +339,40 @@ def test_distance_methods():
         tams.util.distance(p1.iloc[:1], shapely.box(0, 0, 1, 1), method="geodesic")
 
 
+def test_area_and_distance_method_none():
+    import warnings
+
+    box = gpd.GeoSeries(
+        [shapely.box(0.0, 40.0, 3.0, 44.0), None, shapely.Polygon()],
+        index=["box", "missing", "empty"],
+        crs="EPSG:4326",
+    )
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        a = tams.util.area(box, method="none")
+    assert not rec
+    assert a.loc["box"] == pytest.approx(12.0, rel=1e-12)
+    assert np.isnan(a.loc["missing"])
+    assert a.loc["empty"] == 0.0
+
+    # Also works on CRS-naive GeoSeries
+    a_naive = tams.util.area(gpd.GeoSeries([shapely.box(0.0, 0.0, 2.0, 5.0)]), method="none")
+    assert a_naive.iloc[0] == pytest.approx(10.0, rel=1e-12)
+
+    p1 = gpd.GeoSeries([shapely.Point(0.0, 45.0), None], crs="EPSG:4326")
+    p2 = gpd.GeoSeries([shapely.Point(3.0, 49.0), shapely.Point(0.0, 0.0)], crs="EPSG:4326")
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        d = tams.util.distance(p1, p2, method="none")
+        d_scalar = tams.util.distance(p1.iloc[:1], shapely.Point(3.0, 49.0), method="none")
+        d_empty = tams.util.distance(p1.iloc[:1], shapely.Point(), method="none")
+    assert not rec
+    assert d.iloc[0] == pytest.approx(5.0, rel=1e-12)
+    assert np.isnan(d.iloc[1])
+    assert d_scalar.iloc[0] == pytest.approx(5.0, rel=1e-12)
+    assert d_empty.isna().all()
+
+
 def test_distance_spherely(monkeypatch):
     p1 = gpd.GeoSeries([shapely.Point(0, 0), None], crs="EPSG:4326")
     p2 = gpd.GeoSeries([shapely.Point(1, 0), shapely.Point(0, 0)], crs="EPSG:4326")

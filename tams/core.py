@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     import geopandas
     import numpy
     import pandas
+    import pyproj
     import shapely
     import xarray
     from matplotlib.tri import Triangulation
@@ -607,6 +608,8 @@ def _identify_polygons(
 
     if not is_global:
         polys = _contours_to_polygons(cs1, area_method=area_method)
+        # Note: Shapely convex_hull is planar in (lon, lat) degrees; a spherical/projected
+        # hull could differ slightly for very large or high-latitude CEs.
         if convex_hull and not polys.empty:
             polys["geometry"] = polys.geometry.convex_hull
         return polys.pipe(sort_ew).reset_index(drop=True)
@@ -652,7 +655,8 @@ def _identify_polygons(
                             keep_inds.append(i)
             p2 = p2.iloc[keep_inds].reset_index(drop=True)
 
-    # Apply convex hull while Pass 2 polygons are still continuous around x = 0°
+    # Apply planar (lon, lat) convex hull while Pass 2 polygons are still continuous around x = 0°
+    # (see note above regarding spherical/projected hulls).
     if convex_hull:
         if not p1.empty:
             p1["geometry"] = p1.geometry.convex_hull
@@ -1479,17 +1483,20 @@ class Ellipse(NamedTuple):
     """Ellipse fit parameters, e.g. returned by :func:`fit_ellipse`."""
 
     center: tuple[float, float]
-    """Center ``(x, y)`` coordinates."""
+    """Center ``(x, y)`` coordinates (in ``crs`` units, if set)."""
 
     width: float
-    """Diameter in the x-direction before rotation."""
+    """Diameter in the x-direction before rotation (in ``crs`` units, if set)."""
 
     height: float
-    """Diameter in the y-direction before rotation."""
+    """Diameter in the y-direction before rotation (in ``crs`` units, if set)."""
 
     angle: float
     """Rotation angle (degrees) from x-axis to the width axis.
     Positive counter-clockwise."""
+
+    crs: pyproj.crs.CRS | None = None
+    """Coordinate reference system of the ellipse parameters, or ``None`` if unprojected/planar."""
 
     @property
     def a(self) -> float:
@@ -1530,39 +1537,160 @@ class Ellipse(NamedTuple):
         """Alias for :attr:`eccentricity`."""
         return self.eccentricity
 
-    def to_blob(self):
-        """Convert to :class:`~tams.idealized.Blob` object,
-        which provides further conversion methods.
+    def to_polygon(
+        self,
+        *,
+        crs: Any = "EPSG:4326",
+    ) -> shapely.Polygon | shapely.MultiPolygon:
+        """Convert to a Shapely polygon.
+
+        Parameters
+        ----------
+        crs : str, int, or pyproj.CRS, optional
+            Target CRS to reproject the ellipse polygon into when :attr:`crs` is set
+            (default ``'EPSG:4326'``). Geographic outputs crossing the antimeridian
+            are split into ``[-180, 180]`` via :func:`~tams.util.split_antimeridian`.
+            Pass ``None`` to return the polygon in native :attr:`crs` coordinates
+            without reprojecting. Ignored when :attr:`crs` is ``None``.
         """
-        from .idealized import Blob
+        from pyproj import CRS, Transformer
+        from shapely import Point, Polygon, affinity
 
-        return Blob(**self._asdict())
+        c = Point(self.center)
+        d = min(self.width, self.height)
+        circle = c.buffer(d / 2)
+        if self.width == self.height:
+            poly = circle
+        else:
+            poly = affinity.rotate(
+                affinity.scale(circle, xfact=self.width / d, yfact=self.height / d),
+                angle=self.angle,
+                origin=c,
+                use_radians=False,
+            )
+
+        if self.crs is None or crs is None:
+            return poly
+
+        target_crs = CRS.from_user_input(crs)
+        if target_crs == self.crs:
+            return split_antimeridian(poly) if target_crs.is_geographic else poly
+
+        if target_crs.is_geographic:
+            xy = np.asarray(poly.exterior.coords)
+            tran = Transformer.from_crs(self.crs, target_crs, always_xy=True)
+            lons, lats = tran.transform(xy[:, 0], xy[:, 1])
+            lons_u = np.unwrap(lons, period=360.0)
+            if abs(lons_u[-1] - lons_u[0]) < 180.0:
+                lons_u[-1] = lons_u[0]
+                return split_antimeridian(Polygon(np.column_stack((lons_u, lats))))
+            return Polygon(np.column_stack((lons, lats)))
+
+        import geopandas as gpd
+
+        return gpd.GeoSeries([poly], crs=self.crs).to_crs(target_crs).iat[0]
+
+    def to_geopandas(
+        self,
+        *,
+        crs: Any = "EPSG:4326",
+    ) -> geopandas.GeoSeries:
+        """Convert to a single-element :class:`geopandas.GeoSeries`.
+
+        Parameters
+        ----------
+        crs : str, int, or pyproj.CRS, optional
+            Target CRS (default ``'EPSG:4326'``). When :attr:`crs` is set, the ellipse
+            is reprojected to `crs` (pass ``None`` to keep native :attr:`crs`).
+            When :attr:`crs` is ``None``, the returned GeoSeries is tagged with `crs`.
+        """
+        import geopandas as gpd
+
+        poly = self.to_polygon(crs=crs)
+        out_crs = self.crs if crs is None else crs
+        return gpd.GeoSeries([poly], crs=out_crs)
 
 
-def fit_ellipse(p: shapely.Polygon | shapely.MultiPolygon) -> Ellipse:
+def _resolve_ellipse_method(method: Any) -> str | pyproj.CRS:
+    """Validate and resolve the ``method`` argument for :func:`fit_ellipse` / :func:`eccentricity`."""
+    from pyproj import CRS
+    from pyproj.exceptions import CRSError
+
+    if isinstance(method, str):
+        low = method.lower()
+        if low in ("aeqd", "none"):
+            return low
+    if method is None:
+        raise ValueError("Invalid method: None. Pass 'aeqd', 'none', or a CRS accepted by pyproj.")
+    try:
+        return CRS.from_user_input(method)
+    except (CRSError, TypeError, ValueError) as e:
+        raise ValueError(
+            f"Invalid method: {method!r}. Pass 'aeqd', 'none', or a CRS accepted by pyproj."
+        ) from e
+
+
+def _local_aeqd_crs(p: shapely.Polygon) -> pyproj.CRS:
+    """Build a WGS 84 local Azimuthal Equidistant CRS (meters) centered on `p`."""
+    from pyproj import CRS
+
+    minx, miny, maxx, maxy = p.bounds
+    lon0 = ((0.5 * (minx + maxx) + 180.0) % 360.0) - 180.0
+    lat0 = float(np.clip(0.5 * (miny + maxy), -90.0, 90.0))
+    return CRS.from_proj4(f"+proj=aeqd +lat_0={lat0} +lon_0={lon0} +datum=WGS84 +units=m")
+
+
+def fit_ellipse(
+    p: shapely.Polygon | shapely.MultiPolygon,
+    *,
+    method: Any = "aeqd",
+) -> Ellipse:
     """Fit ellipse to the exterior coordinates of the polygon.
 
+    By default (``method='aeqd'``), `p` is assumed to be in geographic
+    ``(lon, lat)`` degrees (WGS 84) and is projected to a local Azimuthal
+    Equidistant CRS (meters) centered on `p` before fitting so that
+    eccentricity and axes are not distorted by latitude.
+
     If `p` is a :class:`~shapely.MultiPolygon` split across the antimeridian,
-    it is reunited via :func:`~tams.util.reunite_antimeridian` before fitting,
-    and the fitted center longitude is wrapped back into ``[-180, 180)``.
+    it is reunited via :func:`~tams.util.reunite_antimeridian` before fitting.
+
+    Parameters
+    ----------
+    p
+        Polygon (or antimeridian-split MultiPolygon) to fit.
+    method : str, int, or pyproj.CRS, optional
+        Coordinate projection used for fitting:
+
+        - ``'aeqd'`` (default): local WGS 84 Azimuthal Equidistant (meters)
+          centered on `p`. Returned :class:`Ellipse` parameters are in meters
+          with :attr:`~Ellipse.crs` set to that local CRS.
+        - ``'none'``: fit directly in the polygon's raw planar coordinates
+          with :attr:`~Ellipse.crs` set to ``None`` (v0.1 behavior).
+        - Any CRS accepted by :meth:`pyproj.crs.CRS.from_user_input`:
+          project `p` from ``'EPSG:4326'`` to that CRS before fitting.
 
     Raises
     ------
     ValueError
-        If ``EllipseModel`` fitting reports failure, or if `p` is a
-        :class:`~shapely.MultiPolygon` that does not reunite into a single polygon.
+        If `method` is invalid, if ``EllipseModel`` fitting reports failure,
+        if `p` has zero area, or if `p` is a :class:`~shapely.MultiPolygon`
+        that does not reunite into a single polygon.
 
     Notes
     -----
-    Using scikit-image ``EllipseModel``
-    https://scikit-image.org/docs/dev/api/skimage.measure.html#skimage.measure.EllipseModel
+    Uses scikit-image ``EllipseModel``
+    (https://scikit-image.org/docs/dev/api/skimage.measure.html#skimage.measure.EllipseModel).
 
     .. versionadded:: 0.2.0
        In v0.1, the fitted ellipse parameters were used to compute the eccentricity
        but not exposed.
     """
+    from pyproj import Transformer
     from shapely import Polygon
     from skimage.measure import EllipseModel
+
+    resolved = _resolve_ellipse_method(method)
 
     p_orig = p
     p = reunite_antimeridian(p)
@@ -1575,6 +1703,20 @@ def fit_ellipse(p: shapely.Polygon | shapely.MultiPolygon) -> Ellipse:
     xy = np.asarray(p.exterior.coords)
     assert xy.shape[1] == 2
 
+    target_crs: pyproj.CRS | None
+    if resolved == "none":
+        target_crs = None
+    elif resolved == "aeqd":
+        target_crs = _local_aeqd_crs(p) if len(xy) > 0 else None
+    else:
+        assert not isinstance(resolved, str)
+        target_crs = resolved
+
+    if target_crs is not None and len(xy) > 0:
+        tran = Transformer.from_crs("EPSG:4326", target_crs, always_xy=True)
+        tx, ty = tran.transform(xy[:, 0], xy[:, 1])
+        xy = np.column_stack((tx, ty))
+
     with warnings.catch_warnings():
         # Current usage is deprecated as of v0.26 (2025-12)
         warnings.filterwarnings(
@@ -1582,16 +1724,25 @@ def fit_ellipse(p: shapely.Polygon | shapely.MultiPolygon) -> Ellipse:
             category=FutureWarning,
             message=".* deprecated",
         )
+        # Exact circles hit a == c in skimage's arctan(2b / (a - c)) (arctan(inf) = pi/2)
+        warnings.filterwarnings(
+            "ignore",
+            category=RuntimeWarning,
+            message="divide by zero encountered in scalar divide",
+        )
 
         m = EllipseModel()
         success = m.estimate(xy)
 
-        if not success or m.params is None or all(p is None for p in m.params):
+        if not success or m.params is None or all(v is None for v in m.params):
             # pre v0.26, success will be False on early exit,
             # but in v0.26, if estimate exits early for one of the defined warnings,
             # success True is returned, but params is not properly defined
             # success is still False for linalg issues
             raise ValueError("unable to fit ellipse to polygon exterior")
+
+        if p.area == 0:
+            raise ValueError("unable to fit ellipse to degenerate zero-area polygon")
 
         xc, yc, xhw, yhw, theta = m.params
         # xc, yc, a, b, theta; from the docs
@@ -1603,7 +1754,7 @@ def fit_ellipse(p: shapely.Polygon | shapely.MultiPolygon) -> Ellipse:
         assert isinstance(xc, float)
         assert isinstance(yc, float)
 
-    if p is not p_orig:
+    if p is not p_orig and (target_crs is None or target_crs.is_geographic):
         xc = ((xc + 180.0) % 360.0) - 180.0
 
     return Ellipse(
@@ -1611,22 +1762,41 @@ def fit_ellipse(p: shapely.Polygon | shapely.MultiPolygon) -> Ellipse:
         width=xhw * 2,
         height=yhw * 2,
         angle=np.rad2deg(theta),
+        crs=target_crs,
     )
 
 
-def eccentricity(p: shapely.Polygon | shapely.MultiPolygon) -> float:
+def eccentricity(
+    p: shapely.Polygon | shapely.MultiPolygon,
+    *,
+    method: Any = "aeqd",
+) -> float:
     """Compute the (first) eccentricity of the least-squares best-fit ellipse
     to the coordinates of the polygon's exterior.
 
+    Parameters
+    ----------
+    p
+        Polygon (or antimeridian-split MultiPolygon) to fit.
+    method : str, int, or pyproj.CRS, optional
+        Coordinate projection used for ellipse fitting (default: ``'aeqd'``,
+        local WGS 84 Azimuthal Equidistant). Pass ``'none'`` for raw planar
+        coordinates. See :func:`fit_ellipse`.
+
+    Notes
+    -----
     .. versionchanged:: 0.2.0
-       Renamed from :func:`calc_ellipse_eccen`.
+       Renamed from :func:`calc_ellipse_eccen` and now fits in a local
+       Azimuthal Equidistant projection (``method='aeqd'``) by default.
 
     See Also
     --------
     fit_ellipse
+    Ellipse.eccentricity
     """
+    resolved = _resolve_ellipse_method(method)
     try:
-        res = fit_ellipse(p)
+        res = fit_ellipse(p, method=resolved)
     except Exception as e:
         warnings.warn(f"ellipse fitting failed for {p}: {e}", stacklevel=2)
         return np.nan
@@ -1693,7 +1863,8 @@ def _classify_one(cs: geopandas.GeoDataFrame) -> str:
     six_hours = pd.Timedelta(hours=6)
 
     if dur_219_25k >= six_hours:  # organized
-        # Compute ellipse eccentricity
+        # Compute ellipse eccentricity (note: convex_hull is planar in lon/lat degrees
+        # after antimeridian reuniting; eccentricity itself fits in local AEQD)
         eps = time_groups[["geometry"]].apply(
             lambda g: eccentricity(reunite_antimeridian(g.dissolve().geometry.iloc[0]).convex_hull)
         )

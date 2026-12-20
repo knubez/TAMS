@@ -241,14 +241,16 @@ def area(
         Accepts any CRS accepted by :meth:`pyproj.crs.CRS.from_user_input`
         (meter-based projected CRS expected), ``'geodesic'`` (ellipsoidal
         geodesic on the CRS ellipsoid via GeoPandas ``geodesic_calculation``
-        when available or :class:`pyproj.Geod`), or ``'spherely'``
-        (spherical area via the optional `spherely` package).
+        when available or :class:`pyproj.Geod`), ``'spherely'``
+        (spherical area via the optional `spherely` package), or ``'none'``
+        to compute planar areas directly in `g`'s :attr:`~geopandas.GeoSeries.crs`
+        without reprojecting (suppressing GeoPandas' geographic-CRS warning).
 
     Returns
     -------
     :
-        Series of areas in m² (or projected CRS squared units) with the same
-        index as `g`. Missing geometries yield ``NaN``.
+        Series of areas in m² (or native/projected CRS squared units) with the
+        same index as `g`. Missing geometries yield ``NaN``.
 
     Notes
     -----
@@ -263,6 +265,15 @@ def area(
     s = g.geometry if isinstance(g, gpd.GeoDataFrame) else g
     if s.empty:
         return pd.Series([], index=s.index, dtype="float64")
+
+    if isinstance(method, str) and method.lower() == "none":
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                category=UserWarning,
+                message=r"Geometry is in a geographic CRS\. Results from 'area' are likely incorrect\.",
+            )
+            return s.area
 
     m = _resolve_geo_method(method, kind="area")
 
@@ -314,7 +325,9 @@ def distance(
         Accepts ``'geodesic'`` (ellipsoidal geodesic via :class:`pyproj.Geod`;
         currently supports :class:`~shapely.Point` geometries only),
         ``'spherely'`` (spherical distance via the optional `spherely` package),
-        or any CRS accepted by :meth:`pyproj.crs.CRS.from_user_input`.
+        any CRS accepted by :meth:`pyproj.crs.CRS.from_user_input`, or ``'none'``
+        to compute planar distances directly in `a`'s :attr:`~geopandas.GeoSeries.crs`
+        without reprojecting (suppressing GeoPandas' geographic-CRS warning).
     align
         If ``True`` (default) and `b` is a GeoDataFrame or GeoSeries, align `a`
         and `b` on their indices before computing distances (matching
@@ -323,7 +336,7 @@ def distance(
     Returns
     -------
     :
-        Series of distances in meters (or projected CRS units).
+        Series of distances in meters (or native/projected CRS units).
         Missing or empty geometries yield ``NaN``.
 
     Notes
@@ -349,10 +362,20 @@ def distance(
     if sa.empty:
         return pd.Series([], index=sa.index, dtype="float64")
 
-    m = _resolve_geo_method(method, kind="distance")
+    skip_crs = isinstance(method, str) and method.lower() == "none"
+    m = None if skip_crs else _resolve_geo_method(method, kind="distance")
 
     if not b_is_series and (b is None or b.is_empty):
         return pd.Series(np.nan, index=sa.index, dtype="float64")
+
+    if skip_crs:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                category=UserWarning,
+                message=r"Geometry is in a geographic CRS\. Results from 'distance' are likely incorrect\.",
+            )
+            return sa.distance(sb, align=align) if sb is not None else sa.distance(b)
 
     if m in {"geodesic", "spherely"}:
         sa_geo = _to_geographic(sa)
@@ -440,13 +463,14 @@ def centroid(
         GeoDataFrame or GeoSeries of geometries.
     method : str, int, or pyproj.CRS, optional
         Projected CRS or method used to compute centroids before transforming
-        back to `g.crs`.
+        back to `g`'s :attr:`~geopandas.GeoSeries.crs`.
         By default (``None``), uses the current ``area_method`` option
         (defaults to ``'EPSG:6933'``; see :func:`tams.set_options`); when
         ``'geodesic'``, falls back to ``'EPSG:6933'`` (global equal-area),
         and when ``'spherely'``, uses ``spherely.centroid``.
-        Pass ``'none'`` to compute centroids directly in `g.crs`
-        without reprojecting (suppressing GeoPandas' geographic-CRS warning).
+        Pass ``'none'`` to compute centroids directly in `g`'s
+        :attr:`~geopandas.GeoSeries.crs` without reprojecting
+        (suppressing GeoPandas' geographic-CRS warning).
 
     Returns
     -------

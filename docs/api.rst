@@ -63,6 +63,7 @@ Ellipse fit parameters:
    Ellipse.width
    Ellipse.height
    Ellipse.angle
+   Ellipse.crs
 
 
 Ellipse properties/methods:
@@ -75,7 +76,8 @@ Ellipse properties/methods:
    Ellipse.c
    Ellipse.e
    Ellipse.eccentricity
-   Ellipse.to_blob
+   Ellipse.to_geopandas
+   Ellipse.to_polygon
 
 
 Deprecated
@@ -242,13 +244,14 @@ Idealized
    Field
    Sim
 
-Blob properties:
+Blob properties/methods:
 
 .. autosummary::
    :toctree: api/
 
    Blob.ring
    Blob.polygon
+   Blob.from_ellipse
 
 Transform blobs:
 

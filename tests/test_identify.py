@@ -355,11 +355,16 @@ def test_identify_antimeridian_idealized_blob(convex_hull):
     # unweighted least-squares vertex fit by ~1e-4.)
     ell_ref = tams.fit_ellipse(ce_ref.geometry.iloc[0])
     ell_am = tams.fit_ellipse(geom)
+    assert ell_am.crs is not None and ell_am.crs.is_projected
     assert ell_am.eccentricity == pytest.approx(ell_ref.eccentricity, rel=1e-3)
     assert ell_am.width == pytest.approx(ell_ref.width, rel=1e-3)
     assert ell_am.height == pytest.approx(ell_ref.height, rel=1e-3)
-    assert abs(ell_am.center[0]) == pytest.approx(180.0, abs=1e-2)
-    assert ell_am.center[1] == pytest.approx(0.0, abs=1e-2)
+    ell_am_c = tams.util.centroid(ell_am.to_geopandas()).iloc[0]
+    assert abs(ell_am_c.x) == pytest.approx(180.0, abs=1e-3)
+    assert ell_am_c.y == pytest.approx(0.0, abs=1e-3)
+    ell_am_planar = tams.fit_ellipse(geom, method="none")
+    assert abs(ell_am_planar.center[0]) == pytest.approx(180.0, abs=1e-3)
+    assert ell_am_planar.center[1] == pytest.approx(0.0, abs=1e-3)
     assert tams.eccentricity(geom) == pytest.approx(
         tams.eccentricity(ce_ref.geometry.iloc[0]), rel=1e-3
     )
