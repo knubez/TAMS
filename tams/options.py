@@ -117,9 +117,10 @@ class set_options:
     Examples
     --------
     >>> import tams
+    >>> tams.set_options(area_method="geodesic")
     >>> with tams.set_options(cache_location="."):
     ...     ds = tams.data.open_example("msg-tb")
-    >>> with tams.set_options(area_method="geodesic"):
+    >>> with tams.set_options(logger_level="DEBUG", logger_handler="stderr"):
     ...     ces = tams.identify(ds["tb"])
     """
 
