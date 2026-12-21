@@ -169,7 +169,7 @@ def _crs_central_meridian(crs: Any) -> float:
     if c.coordinate_operation is not None:
         for p in c.coordinate_operation.params:
             name = p.name.lower()
-            if "longitude" in name and ("origin" in name or "center" in name):
+            if "longitude" in name and any(k in name for k in ("origin", "center", "centre")):
                 return float(p.value)
     return 0.0
 

@@ -1183,6 +1183,8 @@ def _project_geometry(s: geopandas.GeoSeries, *, dx: float) -> geopandas.GeoSeri
     bounds = shifted.bounds
     if orig_in_180 and ((bounds["minx"] < -180.0).any() or (bounds["maxx"] > 180.0).any()):
 
+        unwrapped_types: set[str] = set()
+
         def _wrap_geom(g):
             if g is None or g.is_empty:
                 return g
@@ -1190,6 +1192,9 @@ def _project_geometry(s: geopandas.GeoSeries, *, dx: float) -> geopandas.GeoSeri
                 return split_antimeridian(g)
             if isinstance(g, Point):
                 return Point(((g.x + 180.0) % 360.0) - 180.0, g.y)
+            minx, _, maxx, _ = g.bounds
+            if minx < -180.0 or maxx > 180.0:
+                unwrapped_types.add(g.geom_type)
             return g
 
         shifted = gpd.GeoSeries(
@@ -1197,6 +1202,14 @@ def _project_geometry(s: geopandas.GeoSeries, *, dx: float) -> geopandas.GeoSeri
             index=s.index,
             crs=s.crs,
         )
+        if unwrapped_types:
+            types_str = ", ".join(sorted(unwrapped_types))
+            warnings.warn(
+                f"Antimeridian wrapping in `project` is only supported for Polygon, "
+                f"MultiPolygon, and Point geometries; leaving {types_str} unwrapped.",
+                UserWarning,
+                stacklevel=3,
+            )
 
     return shifted
 
@@ -1207,7 +1220,11 @@ def project(df: geopandas.GeoDataFrame, *, u: float = 0, dt: float = 3600):
     For geographic CRSs (such as ``'EPSG:4326'``), each vertex is shifted along
     its parallel on the CRS's ellipsoid by
     ``dx / (N(lat) * cos(lat))`` radians, preserving ellipsoidal area and
-    wrapping geometries cleanly across the antimeridian (``±180°``).
+    wrapping :class:`~shapely.Polygon`, :class:`~shapely.MultiPolygon`, and
+    :class:`~shapely.Point` geometries cleanly across the antimeridian
+    (``±180°``). Other geometry types (e.g. :class:`~shapely.LineString`) are
+    shifted without antimeridian wrapping (emitting a warning if they cross
+    ``±180°``).
     For projected CRSs, geometries are translated by `u` * `dt` in projected
     *x* units.
 

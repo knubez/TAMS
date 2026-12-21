@@ -2,6 +2,8 @@
 Test :func:`tams.identify` and related routines.
 """
 
+import warnings
+
 import numpy as np
 import pytest
 import shapely
@@ -619,3 +621,19 @@ def test_project_edge_cases():
     assert (coords[:, 0] >= -180.0).all() and (coords[:, 0] <= 180.0).all()
     assert shifted_null.geometry.iloc[1] is None
     assert shifted_null.geometry.iloc[2].is_empty
+
+    # LineStrings stay unwrapped (quiet when in-bounds, warn when crossing ±180°)
+    gdf_line_in = gpd.GeoDataFrame(
+        geometry=[shapely.LineString([(0.0, 0.0), (2.0, 2.0)])], crs="EPSG:4326"
+    )
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        tams.project(gdf_line_in, u=10, dt=3600)
+    assert not rec
+
+    gdf_line_am = gpd.GeoDataFrame(
+        geometry=[shapely.LineString([(179.0, 0.0), (179.8, 1.0)])], crs="EPSG:4326"
+    )
+    with pytest.warns(UserWarning, match="leaving LineString unwrapped"):
+        shifted_line = tams.project(gdf_line_am, u=20, dt=3600)
+    assert shifted_line.bounds.maxx.iloc[0] > 180.0

@@ -436,11 +436,17 @@ def test_centroid_options(monkeypatch, proj_has_ellipsoidal_eqc):
         assert c_sph.y.iloc[0] == 44.5
 
     # Antimeridian-split polygon with lon_0=180 CRS stays at ±180° (does not jump to 0°)
+    # Includes British-spelled "Longitude of projection centre" (e.g. omerc +lonc=180)
     am = tams.util.split_antimeridian(Blob(center=(180.0, 30.0), width=4.0).polygon)
     gs_am = gpd.GeoSeries([am], crs="EPSG:4326")
-    c_lon180 = tams.util.centroid(gs_am, method="+proj=cea +lat_ts=30 +lon_0=180 +datum=WGS84")
-    assert abs(c_lon180.x.iloc[0]) == pytest.approx(180.0, abs=1e-2)
-    assert c_lon180.y.iloc[0] == pytest.approx(30.0, abs=0.05)
+    for crs_180 in (
+        "+proj=cea +lat_ts=30 +lon_0=180 +datum=WGS84",
+        "+proj=omerc +lat_0=0 +lonc=180 +alpha=45 +datum=WGS84",
+    ):
+        assert tams.util._crs_central_meridian(crs_180) == pytest.approx(180.0)
+        c_lon180 = tams.util.centroid(gs_am, method=crs_180)
+        assert abs(c_lon180.x.iloc[0]) == pytest.approx(180.0, abs=1e-2)
+        assert c_lon180.y.iloc[0] == pytest.approx(30.0, abs=0.05)
 
 
 def test_spherely_integration():
