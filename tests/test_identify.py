@@ -519,11 +519,12 @@ def test_identify_respects_area_method_option(parallel):
     assert ce_32663.area_km2.iloc[0] > 1.35 * ce_6933.area_km2.iloc[0]
 
 
-def test_overlap_respects_area_method_option():
+def test_overlap_respects_area_method_option(proj_has_ellipsoidal_eqc):
     import geopandas as gpd
+    from pyproj import Geod
 
     # Two boxes spanning 0° to 60°N: northern half has less true area than southern half,
-    # whereas EPSG:32663 gives them equal area (0.5 overlap fraction).
+    # whereas EPSG:32663 gives them nearly equal area (~0.5 overlap fraction).
     full = gpd.GeoDataFrame(geometry=[shapely.box(0, 0, 10, 60)], crs="EPSG:4326")
     north = gpd.GeoDataFrame(geometry=[shapely.box(0, 30, 10, 60)], crs="EPSG:4326")
 
@@ -534,7 +535,14 @@ def test_overlap_respects_area_method_option():
     with tams.set_options(area_method="geodesic"):
         ov_geod = tams.overlap(full, north, norm="a")[0][0]
 
-    assert ov_32663 == pytest.approx(0.5, rel=1e-3)
+    if proj_has_ellipsoidal_eqc:
+        geod = Geod(ellps="WGS84")
+        _, _, s30_60 = geod.inv(0, 30, 0, 60)
+        _, _, s0_60 = geod.inv(0, 0, 0, 60)
+        assert ov_32663 > 0.5
+        assert ov_32663 == pytest.approx(s30_60 / s0_60, rel=1e-6)  # ~0.50104
+    else:
+        assert ov_32663 == pytest.approx(0.5, rel=1e-6)
     # 4-vertex 10°-wide boxes differ slightly (~0.2%) between parallel (EPSG:6933) and geodesic edges
     assert ov_6933 == pytest.approx(ov_geod, rel=5e-3)
     assert ov_6933 < 0.45

@@ -1,6 +1,19 @@
+import pyproj
 import pytest
+from packaging.version import Version
 
 import tams
+
+# PROJ >= 9.8 (Mar 2026) implements ellipsoidal Equidistant Cylindrical (EPSG:1028) for EPSG:32663
+# (https://github.com/OSGeo/PROJ/pull/4656), where y is the WGS 84 meridional arc
+# rather than spherical R * lat.
+PROJ_HAS_ELLIPSOIDAL_EQC = Version(pyproj.proj_version_str) >= Version("9.8.0")
+
+
+@pytest.fixture
+def proj_has_ellipsoidal_eqc() -> bool:
+    """Whether the installed PROJ uses ellipsoidal Equidistant Cylindrical for EPSG:32663."""
+    return PROJ_HAS_ELLIPSOIDAL_EQC
 
 
 @pytest.fixture

@@ -395,7 +395,7 @@ def test_distance_spherely(monkeypatch):
     assert np.isnan(d_scalar.iloc[1])
 
 
-def test_centroid_options(monkeypatch):
+def test_centroid_options(monkeypatch, proj_has_ellipsoidal_eqc):
     gs = Blob(center=(10.0, 45.0), width=6.0).to_geopandas()
 
     # Default uses area_method (EPSG:6933), which shifts centroid slightly equatorward of 45°
@@ -405,7 +405,10 @@ def test_centroid_options(monkeypatch):
     c_none = tams.util.centroid(gs, method="none")
     assert c_default.y.iloc[0] == pytest.approx(c_6933.y.iloc[0], rel=1e-12)
     assert c_default.y.iloc[0] < 45.0
-    assert c_32663.y.iloc[0] == pytest.approx(45.0, abs=1e-4)
+    if proj_has_ellipsoidal_eqc:
+        assert c_32663.y.iloc[0] == pytest.approx(45.0005924, abs=1e-6)
+    else:
+        assert c_32663.y.iloc[0] == pytest.approx(45.0, abs=1e-4)
     assert c_none.y.iloc[0] == pytest.approx(45.0, abs=1e-4)
 
     # Follows set_options(area_method=...)
