@@ -2,18 +2,42 @@
 TAMS - Tracking Algorithm for Mesoscale Convective Systems
 """
 
-__version__ = "0.1.7"
+__version__ = "0.1.8"
 
+from . import data, util
 from .core import (
+    Ellipse,
     calc_ellipse_eccen,
     classify,
-    contours,
+    contour,
     data_in_contours,
+    eccentricity,
+    fit_ellipse,
     identify,
     overlap,
     project,
     run,
     track,
 )
-from .data import load_example_mpas, load_example_mpas_ug, load_example_tb, load_mpas_precip
-from .util import plot_tracked
+from .options import get_options, set_options
+from .util import _plot_tracked_deprecated as plot_tracked
+
+__all__ = (
+    "Ellipse",
+    "calc_ellipse_eccen",
+    "classify",
+    "contour",
+    "data",
+    "data_in_contours",
+    "eccentricity",
+    "fit_ellipse",
+    "get_options",
+    "identify",
+    "overlap",
+    "plot_tracked",
+    "project",
+    "run",
+    "set_options",
+    "track",
+    "util",
+)

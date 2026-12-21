@@ -1,18 +1,32 @@
 from __future__ import annotations
 
+import os
+import tempfile
+from collections.abc import Generator
 from datetime import datetime
-from typing import Generator
+from pathlib import Path
 
 import pybtex.plugin
 from pybtex.database import Entry, Person
 from pybtex.style.labels import BaseLabelStyle
 from pybtex.style.sorting import BaseSortingStyle
+from sphinx.util import logging
+
+logger = logging.getLogger(__name__)
+
+if "READTHEDOCS" in os.environ:
+    logger.info("Running on Read the Docs, configuring IPython for monochrome.")
+    ipython_dir = Path(tempfile.gettempdir()) / "ipython_monochrome"
+    (ipython_dir / "profile_default").mkdir(parents=True, exist_ok=True)
+    with open(ipython_dir / "profile_default" / "ipython_config.py", "w") as f:
+        f.write("c.InteractiveShell.colors = 'NoColor'\n")
+    os.environ["IPYTHONDIR"] = str(ipython_dir)
 
 project = "tams"
 html_title = "TAMS"
 html_logo = "_static/TAMS-logo.png"
 author = "K. M. Núñez Ocasio and Z. Moon"
-copyright = "2022\u20132025, K. M. Núñez Ocasio and Z. Moon"
+copyright = "2022\u20132026, K. M. Núñez Ocasio and Z. Moon"
 
 extensions = [
     "sphinx.ext.autodoc",
@@ -23,16 +37,17 @@ extensions = [
     "sphinxcontrib.bibtex",
     "myst_nb",
     "sphinxext.opengraph",
-    "sphinx-prompt",
+    "sphinx_prompt",
     "sphinx_copybutton",
     "sphinx_togglebutton",
 ]
+
+nitpicky = True
 
 exclude_patterns = [
     "_build/**/*",
     "**.ipynb_checkpoints",
     # "api/**/*",
-    "examples/t2.ipynb",
 ]
 
 html_theme = "sphinx_book_theme"
@@ -44,24 +59,43 @@ intersphinx_mapping = {
     "pandas": ("https://pandas.pydata.org/pandas-docs/stable/", None),
     "matplotlib": ("https://matplotlib.org/stable/", None),
     "geopandas": ("https://geopandas.org/en/stable/", None),
+    "pyproj": ("https://pyproj4.github.io/pyproj/stable/", None),
     "dask": ("https://docs.dask.org/en/latest/", None),
     "shapely": ("https://shapely.readthedocs.io/en/stable/", None),
     "earthaccess": ("https://earthaccess.readthedocs.io/en/stable/", None),
+    "cartopy": ("https://cartopy.readthedocs.io/stable/", None),
 }
+
+extlinks = {
+    "issue": ("https://github.com/knubez/TAMS/issues/%s", "GH%s"),
+    "pull": ("https://github.com/knubez/TAMS/pull/%s", "PR%s"),
+}
+
 
 napoleon_google_docstring = False
 napoleon_numpy_docstring = True
 napoleon_preprocess_types = True
 napoleon_use_param = True
-napoleon_use_rtype = False
+napoleon_use_rtype = True
 
 napoleon_type_aliases = {
     "DataArray": "~xarray.DataArray",
     "Dataset": "~xarray.Dataset",
     "Figure": "~matplotlib.figure.Figure",
     "Axes": "~matplotlib.axes.Axes",
+    "Ellipse": "~matplotlib.patches.Ellipse",
+    "Triangulation": "~matplotlib.tri.Triangulation",
+    "Colormap": "~matplotlib.colors.Colormap",
     "Callable": "~typing.Callable",
+    "GeoSeries": "geopandas.GeoSeries",
+    "GeoDataFrame": "geopandas.GeoDataFrame",
+    "gpd.GeoSeries": "geopandas.GeoSeries",
     "gpd.GeoDataFrame": "geopandas.GeoDataFrame",
+    "GeoAxes": "~cartopy.mpl.geoaxes.GeoAxes",
+    "pyproj.CRS": "~pyproj.crs.CRS",
+    "Shapely geometry": ":doc:`Shapely geometry <shapely:geometry>`",
+    "Path": "~pathlib.Path",
+    "datetime-like": ":func:`datetime-like <pandas.to_datetime>`",
     # General terms
     "sequence": ":term:`sequence`",
     "iterable": ":term:`iterable`",
@@ -74,6 +108,7 @@ napoleon_type_aliases = {
     # NumPy terms
     "array_like": ":term:`array_like`",
     "array-like": ":term:`array-like <array_like>`",
+    "duck-array": ":term:`duck-array <duck array>`",
     "scalar": ":term:`scalar`",
     "array": ":term:`array`",
     "hashable": ":term:`hashable <name>`",
@@ -159,3 +194,22 @@ Style.default_sorting_style = bibtex_default_style
 
 # Original: None
 Style.default_label_style = bibtex_default_style
+
+
+def setup(app):
+    def skip_member(app, what, name, obj, skip, options):
+        if name.startswith("_"):
+            return True
+
+        # print(f"{name=}, {what=}, {obj=}")
+
+        # Skip inherited (named) tuple methods
+        if what == "method":
+            qualname = getattr(obj, "__qualname__", "")
+
+            if qualname.startswith("tuple."):
+                return True
+
+        return skip
+
+    app.connect("autodoc-skip-member", skip_member)

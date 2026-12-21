@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "0 12 1,15 * *"
 
 jobs:
   test:
@@ -13,20 +15,34 @@ jobs:
     defaults:
       run:
         shell: bash -l {0}
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.14"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: Prepare environment file
+        id: env-file
+        run: |
+          env_file="${{ runner.temp }}/environment-ci.yml"
+          # Drop Docs section (not needed in CI)
+          sed '/^  # Docs/,$d' environment-dev.yml > "$env_file"
+          # spherely does not have a conda-forge Python 3.14 build yet
+          if [ "${{ matrix.python-version }}" = "3.14" ]; then
+            sed -i '/spherely/d' "$env_file"
+          fi
+          echo "path=$env_file" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
-        uses: mamba-org/setup-micromamba@v2
+        uses: mamba-org/setup-micromamba@v3
         with:
-          environment-file: environment-dev.yml
+          environment-file: ${{ steps.env-file.outputs.path }}
           cache-environment: true
-
-      - name: Download the sample data
-        run: python -c "from tams.data import download_examples; download_examples()"
+          create-args: >-
+            python=${{ matrix.python-version }}
 
       - name: pytest
-        run: pytest -v -ra test_tams.py
+        run: pytest -v -ra tests
 
       - name: Run as script
         run: python -m tams.core
@@ -35,4 +51,14 @@ jobs:
         run: |
           mypy --install-types --non-interactive \
             --ignore-missing-imports \
-            tams test_tams.py
+            tams tests
+
+  links:
+    name: Check links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check links with lychee
+        id: lychee
+        uses: lycheeverse/lychee-action@v2
