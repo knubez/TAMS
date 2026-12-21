@@ -3,6 +3,7 @@ Test :func:`tams.run`.
 """
 
 import geopandas as gpd
+import pytest
 import xarray as xr
 
 import tams
@@ -26,6 +27,13 @@ def test_tams_run_basic(mpas):
     mcs.groupby("mcs_id").nce.mean().reset_index(drop=True).eq(  # codespell:ignore nce
         mcs_summary["mean_nce"]  # codespell:ignore nce
     ).all()
+
+    expected_dist_km = (
+        tams.util.distance(mcs_summary.first_centroid, mcs_summary.last_centroid) / 1e3
+    )
+    assert mcs_summary["distance_km"].to_numpy(dtype=float) == pytest.approx(
+        expected_dist_km.to_numpy(dtype=float)
+    )
 
 
 # TODO: test to check crs of all geometry columns returned by `run` are correct

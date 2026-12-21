@@ -10,6 +10,7 @@ dependencies:
   - matplotlib >=3.4,!=3.8.0
   - numpy <2.5
   - pandas =2.*
+  - pyproj
   - scikit-image
   - shapely
   - xarray
@@ -27,12 +28,14 @@ dependencies:
   - regionmask >=0.9
   - scipy
   - seaborn >=0.13.2
+  - spherely >=0.1
   #
   # Development and tests
   - flit
   - ipywidgets
   - jupyterlab
   - mypy
+  - packaging
   - pytest >=6.0
   - pytest-mock
   - rich
