@@ -21,10 +21,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Prepare environment file
+        id: env-file
+        run: |
+          env_file="${{ runner.temp }}/environment-ci.yml"
+          # Drop Docs section (not needed in CI)
+          sed '/^  # Docs/,$d' environment-dev.yml > "$env_file"
+          # spherely does not have a conda-forge Python 3.14 build yet
+          if [ "${{ matrix.python-version }}" = "3.14" ]; then
+            sed -i '/spherely/d' "$env_file"
+          fi
+          echo "path=$env_file" >> "$GITHUB_OUTPUT"
+
       - name: Set up Python
         uses: mamba-org/setup-micromamba@v3
         with:
-          environment-file: environment-dev.yml
+          environment-file: ${{ steps.env-file.outputs.path }}
           cache-environment: true
           create-args: >-
             python=${{ matrix.python-version }}
