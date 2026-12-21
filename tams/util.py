@@ -280,6 +280,7 @@ def area(
     if m == "geodesic":
         s_geo = _to_geographic(s)
         if getattr(gpd.options, "geodesic_calculation", False):
+            # GeoPandas geodesic option for area and length is in main (8619b68, Dec 2026), not in 1.2.x yet
             return s_geo.area.astype("float64", copy=False)
         return pd.Series(_geodesic_area_pyproj(s_geo), index=s.index, dtype="float64")
 
