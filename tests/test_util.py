@@ -624,11 +624,13 @@ def test_to_geographic_antimeridian_and_geometry_types():
 
 
 def test_to_geographic_densification_and_pole():
-    # High-latitude square with vs without max_segment_length
+    # High-latitude square with vs without max_segment_length (0 and None both skip)
     sq = tams.shapes.make_square((0, 0), 1000.0)
     coarse = tams.util.to_geographic(sq, origin=(0, 70), units="km")
+    coarse_zero = tams.util.to_geographic(sq, origin=(0, 70), units="km", max_segment_length=0)
     dense = tams.util.to_geographic(sq, origin=(0, 70), units="km", max_segment_length=50.0)
     assert isinstance(coarse, shapely.Polygon) and isinstance(dense, shapely.Polygon)
+    assert coarse.equals_exact(coarse_zero, 1e-12)
     assert len(dense.exterior.coords) > len(coarse.exterior.coords)
     # Densified northern/southern edges curve noticeably in latitude compared to 4-vertex coarse
     assert dense.bounds[3] > coarse.bounds[3]
@@ -649,8 +651,9 @@ def test_to_geographic_validation_and_identity():
         tams.util.to_geographic(cir, origin=(0, 0), crs="EPSG:3857")
     with pytest.raises(ValueError, match="target_crs must be geographic"):
         tams.util.to_geographic(cir, origin=(0, 0), target_crs="EPSG:6933")
-    with pytest.raises(ValueError, match="max_segment_length must be positive"):
-        tams.util.to_geographic(cir, origin=(0, 0), max_segment_length=0)
+    for bad_len in (-1, float("nan")):
+        with pytest.raises(ValueError, match="max_segment_length must be non-negative"):
+            tams.util.to_geographic(cir, origin=(0, 0), max_segment_length=bad_len)
 
     # Same CRS (geographic) still splits polygons, lines, and collections across ±180°
     overflow = tams.shapes.make_circle((180, 0), 5.0)

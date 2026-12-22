@@ -292,6 +292,8 @@ def to_geographic(
         `geom` via :func:`shapely.segmentize` before transforming.
         Useful for polygons or lines with long straight edges (e.g. rectangles,
         triangles, straight cone sides) so edges curve accurately on the globe.
+        Currently, no densification is performed by default; pass ``0`` to
+        explicitly opt out.
 
     Returns
     -------
@@ -332,9 +334,10 @@ def to_geographic(
         raise ValueError(f"target_crs must be geographic (got {target_crs!r})")
 
     if max_segment_length is not None:
-        if not max_segment_length > 0:
-            raise ValueError(f"max_segment_length must be positive (got {max_segment_length})")
-        geom = shapely.segmentize(geom, max_segment_length)
+        if not max_segment_length >= 0:
+            raise ValueError(f"max_segment_length must be non-negative (got {max_segment_length})")
+        if max_segment_length > 0:
+            geom = shapely.segmentize(geom, max_segment_length)
 
     if geom.is_empty:
         return geom
@@ -447,7 +450,7 @@ def _import_spherely():
     return spherely
 
 
-def _to_geographic(s: geopandas.GeoSeries) -> geopandas.GeoSeries:
+def _ensure_geographic(s: geopandas.GeoSeries) -> geopandas.GeoSeries:
     if s.crs is None:
         raise ValueError("Input geometries must have a CRS set for this calculation")
     if not s.crs.is_geographic:
@@ -580,7 +583,7 @@ def area(
     m = _resolve_geo_method(method, kind="area")
 
     if m == "geodesic":
-        s_geo = _to_geographic(s)
+        s_geo = _ensure_geographic(s)
         if getattr(gpd.options, "geodesic_calculation", False):
             # GeoPandas geodesic option for area and length is in main (8619b68, Dec 2026), not in 1.2.x yet
             return s_geo.area.astype("float64", copy=False)
@@ -588,7 +591,7 @@ def area(
 
     if m == "spherely":
         spherely = _import_spherely()
-        s_geo = _to_geographic(s)
+        s_geo = _ensure_geographic(s)
         arr = s_geo.to_numpy()
         missing, empty = _missing_and_empty(arr)
         valid = ~(missing | empty)
@@ -681,12 +684,12 @@ def distance(
             return sa.distance(sb, align=align) if sb is not None else sa.distance(b)
 
     if m in {"geodesic", "spherely"}:
-        sa_geo = _to_geographic(sa)
+        sa_geo = _ensure_geographic(sa)
         arr_a = sa_geo.to_numpy()
         bad_a = np.logical_or(*_missing_and_empty(arr_a))
 
         if sb is not None:
-            sb_geo = _to_geographic(sb)
+            sb_geo = _ensure_geographic(sb)
             if sb_geo.crs != sa_geo.crs:
                 sb_geo = sb_geo.to_crs(sa_geo.crs)
             arr_b = sb_geo.to_numpy()
@@ -803,7 +806,7 @@ def centroid(
         elif crs == "spherely":
             spherely = _import_spherely()
             crs0 = s.crs
-            s_geo = _to_geographic(s)
+            s_geo = _ensure_geographic(s)
             arr = s_geo.to_numpy()
             missing, empty = _missing_and_empty(arr)
             valid = ~(missing | empty)
