@@ -309,6 +309,8 @@ Geometry:
    distance
    reunite_antimeridian
    split_antimeridian
+   local_crs
+   to_geographic
    sort_ew
 
 Plotting:
@@ -335,6 +337,43 @@ Logging:
    set_logger_level
    set_logger_handler
    get_worker_logger
+
+
+Shapes
+------
+
+:mod:`tams.shapes`
+
+.. automodule:: tams.shapes
+
+Primitives:
+
+.. autosummary::
+   :toctree: api/
+
+   make_line
+   make_arc
+   make_square
+   make_rectangle
+   make_circle
+   make_ellipse
+   make_sector
+   make_cone
+   make_circle_cone
+
+Operations:
+
+.. autosummary::
+   :toctree: api/
+
+   split
+
+Types:
+
+.. autosummary::
+   :toctree: api/
+
+   PointLike
 
 
 .. currentmodule:: tams

@@ -25,6 +25,7 @@ examples/identify.ipynb
 examples/track.ipynb
 examples/get.ipynb
 examples/idealized.ipynb
+examples/shapes.ipynb
 ```
 
 ```{toctree}
