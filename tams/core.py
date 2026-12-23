@@ -23,10 +23,12 @@ from .util import (
     distance,
     get_logger,
     get_worker_logger,
+    local_crs,
     reunite_antimeridian,
     sort_ew,
     split_antimeridian,
     the_unique,
+    to_geographic,
 )
 
 if TYPE_CHECKING:
@@ -1570,21 +1572,12 @@ class Ellipse(NamedTuple):
             Pass ``None`` to return the polygon in native :attr:`crs` coordinates
             without reprojecting. Ignored when :attr:`crs` is ``None``.
         """
-        from pyproj import CRS, Transformer
-        from shapely import Point, Polygon, affinity
+        from pyproj import CRS
+        from shapely import MultiPolygon, Polygon
 
-        c = Point(self.center)
-        d = min(self.width, self.height)
-        circle = c.buffer(d / 2)
-        if self.width == self.height:
-            poly = circle
-        else:
-            poly = affinity.rotate(
-                affinity.scale(circle, xfact=self.width / d, yfact=self.height / d),
-                angle=self.angle,
-                origin=c,
-                use_radians=False,
-            )
+        from .shapes import make_ellipse
+
+        poly = make_ellipse(self.center, self.width, self.height, angle=self.angle)
 
         if self.crs is None or crs is None:
             return poly
@@ -1594,14 +1587,9 @@ class Ellipse(NamedTuple):
             return split_antimeridian(poly) if target_crs.is_geographic else poly
 
         if target_crs.is_geographic:
-            xy = np.asarray(poly.exterior.coords)
-            tran = Transformer.from_crs(self.crs, target_crs, always_xy=True)
-            lons, lats = tran.transform(xy[:, 0], xy[:, 1])
-            lons_u = np.unwrap(lons, period=360.0)
-            if abs(lons_u[-1] - lons_u[0]) < 180.0:
-                lons_u[-1] = lons_u[0]
-                return split_antimeridian(Polygon(np.column_stack((lons_u, lats))))
-            return Polygon(np.column_stack((lons, lats)))
+            out = to_geographic(poly, crs=self.crs, target_crs=target_crs)
+            assert isinstance(out, (Polygon, MultiPolygon))
+            return out
 
         import geopandas as gpd
 
@@ -1649,12 +1637,10 @@ def _resolve_ellipse_method(method: Any) -> str | pyproj.CRS:
 
 def _local_aeqd_crs(p: shapely.Polygon) -> pyproj.CRS:
     """Build a WGS 84 local Azimuthal Equidistant CRS (meters) centered on `p`."""
-    from pyproj import CRS
-
     minx, miny, maxx, maxy = p.bounds
-    lon0 = ((0.5 * (minx + maxx) + 180.0) % 360.0) - 180.0
+    lon0 = 0.5 * (minx + maxx)
     lat0 = float(np.clip(0.5 * (miny + maxy), -90.0, 90.0))
-    return CRS.from_proj4(f"+proj=aeqd +lat_0={lat0} +lon_0={lon0} +datum=WGS84 +units=m")
+    return local_crs((lon0, lat0))
 
 
 def fit_ellipse(

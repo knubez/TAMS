@@ -96,6 +96,11 @@
   CRS recognized by GeoPandas/`pyproj`, `'geodesic'`, or optional `'spherely'`),
   and accessed directly through {func}`tams.util.area` and {func}`tams.util.distance`
   ({pull}`107`).
+- Create and split 2-D Shapely shapes (squares, rectangles, circles, ellipses,
+  arcs, sectors, cones, and circle-cones) using {mod}`tams.shapes`, and project
+  local-plane shapes to WGS 84 (with antimeridian splitting) using
+  {func}`tams.util.local_crs` and {func}`tams.util.to_geographic` ({pull}`108`).
+  See {doc}`/examples/shapes` for examples.
 
 [^split-lon]:
     Unlike periodic input grids (`[-180, 180)`), split polygon vertices

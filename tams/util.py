@@ -9,22 +9,26 @@ namespace.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import sys
 import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 if TYPE_CHECKING:
     import geopandas
     import pandas
+    import pyproj
     import shapely
     from cartopy.mpl.geoaxes import GeoAxes
     from matplotlib.axes import Axes
     from matplotlib.colors import Colormap
+
+    from .shapes import PointLike
 
 
 def reunite_antimeridian(
@@ -69,6 +73,18 @@ def reunite_antimeridian(
     return geom
 
 
+def _extract_polygons(geom: shapely.Geometry) -> list[shapely.Polygon]:
+    from shapely import MultiPolygon, Polygon
+
+    if geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [geom]
+    if isinstance(geom, MultiPolygon):
+        return [p for p in geom.geoms if not p.is_empty]
+    return [p for p in getattr(geom, "geoms", ()) if isinstance(p, Polygon) and not p.is_empty]
+
+
 def _wrap_x_bounds(
     geom: shapely.Polygon | shapely.MultiPolygon,
     *,
@@ -87,23 +103,14 @@ def _wrap_x_bounds(
     if minx >= -x_max and maxx <= x_max:
         return geom
 
-    def _extract_polys(g) -> list[Polygon]:
-        if g.is_empty:
-            return []
-        if isinstance(g, Polygon):
-            return [g]
-        if isinstance(g, MultiPolygon):
-            return [p for p in g.geoms if not p.is_empty]
-        return [p for p in getattr(g, "geoms", ()) if isinstance(p, Polygon) and not p.is_empty]
-
     parts: list[Polygon] = []
     if minx < -x_max:
-        for p in _extract_polys(geom.intersection(box(-3.0 * x_max, -y_max, -x_max, y_max))):
+        for p in _extract_polygons(geom.intersection(box(-3.0 * x_max, -y_max, -x_max, y_max))):
             parts.append(affinity.translate(p, xoff=2.0 * x_max))
-    for p in _extract_polys(geom.intersection(box(-x_max, -y_max, x_max, y_max))):
+    for p in _extract_polygons(geom.intersection(box(-x_max, -y_max, x_max, y_max))):
         parts.append(p)
     if maxx > x_max:
-        for p in _extract_polys(geom.intersection(box(x_max, -y_max, 3.0 * x_max, y_max))):
+        for p in _extract_polygons(geom.intersection(box(x_max, -y_max, 3.0 * x_max, y_max))):
             parts.append(affinity.translate(p, xoff=-2.0 * x_max))
 
     if not parts:
@@ -135,6 +142,304 @@ def split_antimeridian(
     return _wrap_x_bounds(geom, x_max=180.0, y_max=91.0)
 
 
+def local_crs(
+    origin: PointLike,
+    *,
+    proj: Literal["aeqd", "laea"] = "aeqd",
+    units: Literal["m", "km"] = "m",
+) -> pyproj.crs.CRS:
+    """Build a WGS 84 local azimuthal projected CRS centered on `origin`.
+
+    Shapes built in 2-D coordinates around ``(0, 0)`` in this CRS represent
+    true physical distances (``proj='aeqd'``) or equal areas (``proj='laea'``)
+    around `origin`, and can be transformed to geographic coordinates with
+    :func:`to_geographic`.
+
+    Parameters
+    ----------
+    origin
+        Geographic ``(lon, lat)`` center in degrees.
+        Longitudes are normalized into ``[-180, 180)``.
+    proj : {'aeqd', 'laea'}
+        Azimuthal projection family:
+
+        - ``'aeqd'`` (default): Azimuthal Equidistant (preserves radial distances
+          and bearings from `origin`).
+        - ``'laea'``: Lambert Azimuthal Equal-Area (preserves areas).
+    units : {'m', 'km'}
+        Linear coordinate units (default ``'m'``).
+
+    Returns
+    -------
+    :
+        Projected :class:`pyproj.crs.CRS`.
+
+    Notes
+    -----
+    .. versionadded:: 0.2.0
+    """
+    from pyproj import CRS
+    from shapely import Point
+
+    pt = origin if isinstance(origin, Point) else Point(origin)
+    lon0, lat0 = float(pt.x), float(pt.y)
+    if not -90.0 <= lat0 <= 90.0:
+        raise ValueError(f"origin latitude must be in [-90, 90] (got {lat0})")
+    lon0 = ((lon0 + 180.0) % 360.0) - 180.0
+
+    proj_l = proj.lower()
+    if proj_l not in ("aeqd", "laea"):
+        raise ValueError(f"proj must be 'aeqd' or 'laea' (got {proj!r})")
+
+    units_l = units.lower()
+    if units_l not in ("m", "km"):
+        raise ValueError(f"units must be 'm' or 'km' (got {units!r})")
+
+    return CRS.from_proj4(
+        f"+proj={proj_l} +lat_0={lat0} +lon_0={lon0} +datum=WGS84 +units={units_l}"
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _get_transformer(src_wkt: str, dst_wkt: str) -> pyproj.Transformer:
+    from pyproj import CRS, Transformer
+
+    return Transformer.from_crs(CRS.from_wkt(src_wkt), CRS.from_wkt(dst_wkt), always_xy=True)
+
+
+def _extract_lines(geom: shapely.Geometry) -> list[shapely.LineString]:
+    from shapely import LineString, MultiLineString
+
+    if geom.is_empty:
+        return []
+    if isinstance(geom, LineString):
+        return [geom]
+    if isinstance(geom, MultiLineString):
+        return [ls for ls in geom.geoms if not ls.is_empty]
+    return [
+        ls for ls in getattr(geom, "geoms", ()) if isinstance(ls, LineString) and not ls.is_empty
+    ]
+
+
+def _split_line_antimeridian(
+    line: shapely.LineString,
+) -> shapely.LineString | shapely.MultiLineString:
+    """Split an unwrapped :class:`~shapely.LineString` extending beyond ``[-180, 180]``
+    at the antimeridian (``±180°``) and wrap overflow parts back into ``[-180, 180]``.
+    """
+    from shapely import MultiLineString, affinity, box
+
+    if line.is_empty:
+        return line
+
+    minx, _, maxx, _ = line.bounds
+    if minx >= -180.0 and maxx <= 180.0:
+        return line
+
+    parts: list[shapely.LineString] = []
+    if minx < -180.0:
+        for ls in _extract_lines(line.intersection(box(-540.0, -91.0, -180.0, 91.0))):
+            parts.append(affinity.translate(ls, xoff=360.0))
+    for ls in _extract_lines(line.intersection(box(-180.0, -91.0, 180.0, 91.0))):
+        parts.append(ls)
+    if maxx > 180.0:
+        for ls in _extract_lines(line.intersection(box(180.0, -91.0, 540.0, 91.0))):
+            parts.append(affinity.translate(ls, xoff=-360.0))
+
+    if not parts:
+        return line
+    if len(parts) == 1:
+        return parts[0]
+    return MultiLineString(parts)
+
+
+def to_geographic(
+    geom: shapely.Geometry,
+    *,
+    origin: PointLike | None = None,
+    crs: Any = None,
+    proj: Literal["aeqd", "laea"] = "aeqd",
+    units: Literal["m", "km"] = "m",
+    target_crs: Any = "EPSG:4326",
+    max_segment_length: float | None = None,
+) -> shapely.Geometry:
+    """Transform a 2-D geometry from a local projected CRS to geographic coordinates.
+
+    Specify either `origin` (to build a local azimuthal CRS via :func:`local_crs`)
+    or an existing `crs`. Geographic outputs crossing the antimeridian (``±180°``)
+    are unwrapped and split cleanly back into ``[-180, 180]`` longitude
+    (via :func:`split_antimeridian` for polygons).
+
+    Parameters
+    ----------
+    geom : Shapely geometry
+        Geometry in the source projected CRS (e.g. centered around ``(0, 0)``).
+    origin
+        Geographic ``(lon, lat)`` center in degrees for :func:`local_crs`.
+        Mutually exclusive with `crs`.
+    crs : str, int, or pyproj.CRS, optional
+        Explicit source CRS of `geom`. Mutually exclusive with `origin`.
+    proj : {'aeqd', 'laea'}
+        Projection family passed to :func:`local_crs` when `origin` is given
+        (default ``'aeqd'``).
+    units : {'m', 'km'}
+        Coordinate units passed to :func:`local_crs` when `origin` is given
+        (default ``'m'``).
+    target_crs : str, int, or pyproj.CRS
+        Target geographic CRS (default ``'EPSG:4326'``).
+    max_segment_length
+        Optional maximum segment length (in source CRS units) used to densify
+        `geom` via :func:`shapely.segmentize` before transforming.
+        Useful for polygons or lines with long straight edges (e.g. rectangles,
+        triangles, straight cone sides) so edges curve accurately on the globe.
+        Currently, no densification is performed by default; pass ``0`` to
+        explicitly opt out.
+
+    Returns
+    -------
+    Shapely geometry
+        Transformed Shapely geometry in `target_crs` coordinates.
+
+    Notes
+    -----
+    Pole-enclosing polygons (whose exterior rings wind by ±360° in longitude)
+    are returned as raw ``(lon, lat)`` rings without antimeridian splitting,
+    which is not a valid planar Plate Carree polygon.
+
+    .. versionadded:: 0.2.0
+    """
+    import shapely
+    from pyproj import CRS
+    from shapely import (
+        GeometryCollection,
+        LinearRing,
+        LineString,
+        MultiLineString,
+        MultiPoint,
+        MultiPolygon,
+        Point,
+        Polygon,
+    )
+
+    if (origin is None) == (crs is None):
+        raise ValueError("Specify exactly one of `origin` or `crs`.")
+
+    src_crs = (
+        local_crs(origin, proj=proj, units=units)
+        if origin is not None
+        else CRS.from_user_input(crs)
+    )
+    dst_crs = CRS.from_user_input(target_crs)
+    if not dst_crs.is_geographic:
+        raise ValueError(f"target_crs must be geographic (got {target_crs!r})")
+
+    if max_segment_length is not None:
+        if not max_segment_length >= 0:
+            raise ValueError(f"max_segment_length must be non-negative (got {max_segment_length})")
+        if max_segment_length > 0:
+            geom = shapely.segmentize(geom, max_segment_length)
+
+    if geom.is_empty:
+        return geom
+
+    if src_crs == dst_crs:
+
+        def _split_same_crs(g: shapely.Geometry) -> shapely.Geometry:
+            if g.is_empty:
+                return g
+            if isinstance(g, (Polygon, MultiPolygon)):
+                return split_antimeridian(g)
+            if isinstance(g, LinearRing):
+                split_ls = _split_line_antimeridian(g)
+                if isinstance(split_ls, LineString) and split_ls.is_ring:
+                    return LinearRing(split_ls.coords)
+                return split_ls
+            if isinstance(g, LineString):
+                return _split_line_antimeridian(g)
+            if isinstance(g, MultiLineString):
+                line_parts: list[LineString] = []
+                for ls in g.geoms:
+                    line_parts.extend(_extract_lines(_split_line_antimeridian(ls)))
+                return line_parts[0] if len(line_parts) == 1 else MultiLineString(line_parts)
+            if isinstance(g, GeometryCollection):
+                return GeometryCollection([_split_same_crs(sub) for sub in g.geoms])
+            return g
+
+        return _split_same_crs(geom)
+
+    tran = _get_transformer(src_crs.to_wkt(), dst_crs.to_wkt())
+
+    def _transform_poly(poly: Polygon) -> Polygon | MultiPolygon:
+        xy = np.asarray(poly.exterior.coords)
+        lons, lats = tran.transform(xy[:, 0], xy[:, 1])
+        lons_u = np.unwrap(lons, period=360.0)
+        if abs(lons_u[-1] - lons_u[0]) < 180.0:
+            lons_u[-1] = lons_u[0]
+            ext_mean = float(np.mean(lons_u[:-1]))
+            holes: list[np.ndarray] = []
+            for ring in poly.interiors:
+                hxy = np.asarray(ring.coords)
+                hlons, hlats = tran.transform(hxy[:, 0], hxy[:, 1])
+                hlons_u = np.unwrap(hlons, period=360.0)
+                if abs(hlons_u[-1] - hlons_u[0]) < 180.0:
+                    hlons_u[-1] = hlons_u[0]
+                shift = 360.0 * round((ext_mean - float(np.mean(hlons_u[:-1]))) / 360.0)
+                holes.append(np.column_stack((hlons_u + shift, hlats)))
+            return split_antimeridian(Polygon(np.column_stack((lons_u, lats)), holes))
+
+        # Pole-enclosing ring (longitudes wind by ±360°)
+        pole_holes: list[np.ndarray] = []
+        for ring in poly.interiors:
+            hxy = np.asarray(ring.coords)
+            hlons, hlats = tran.transform(hxy[:, 0], hxy[:, 1])
+            pole_holes.append(np.column_stack((hlons, hlats)))
+        return Polygon(np.column_stack((lons, lats)), pole_holes)
+
+    def _transform(g: shapely.Geometry) -> shapely.Geometry:
+        if g.is_empty:
+            return g
+        if isinstance(g, Point):
+            lon, lat = tran.transform(g.x, g.y)
+            return Point(lon, lat)
+        if isinstance(g, MultiPoint):
+            xy = np.asarray([(pt.x, pt.y) for pt in g.geoms])
+            lons, lats = tran.transform(xy[:, 0], xy[:, 1])
+            return MultiPoint(np.column_stack((lons, lats)))
+        if isinstance(g, LinearRing):
+            xy = np.asarray(g.coords)
+            lons, lats = tran.transform(xy[:, 0], xy[:, 1])
+            lons_u = np.unwrap(lons, period=360.0)
+            if abs(lons_u[-1] - lons_u[0]) < 180.0:
+                lons_u[-1] = lons_u[0]
+                split_ls = _split_line_antimeridian(LineString(np.column_stack((lons_u, lats))))
+                if isinstance(split_ls, LineString) and split_ls.is_ring:
+                    return LinearRing(split_ls.coords)
+                return split_ls
+            return LinearRing(np.column_stack((lons, lats)))
+        if isinstance(g, LineString):
+            xy = np.asarray(g.coords)
+            lons, lats = tran.transform(xy[:, 0], xy[:, 1])
+            lons_u = np.unwrap(lons, period=360.0)
+            return _split_line_antimeridian(LineString(np.column_stack((lons_u, lats))))
+        if isinstance(g, MultiLineString):
+            parts_l: list[LineString] = []
+            for ls in g.geoms:
+                parts_l.extend(_extract_lines(_transform(ls)))
+            return parts_l[0] if len(parts_l) == 1 else MultiLineString(parts_l)
+        if isinstance(g, Polygon):
+            return _transform_poly(g)
+        if isinstance(g, MultiPolygon):
+            parts_p: list[Polygon] = []
+            for p in g.geoms:
+                parts_p.extend(_extract_polygons(_transform_poly(p)))
+            return parts_p[0] if len(parts_p) == 1 else MultiPolygon(parts_p)
+        if isinstance(g, GeometryCollection):
+            return GeometryCollection([_transform(sub) for sub in g.geoms])
+        raise TypeError(f"Unsupported geometry type: {type(g).__name__}")
+
+    return _transform(geom)
+
+
 def _import_spherely():
     try:
         import spherely
@@ -145,7 +450,7 @@ def _import_spherely():
     return spherely
 
 
-def _to_geographic(s: geopandas.GeoSeries) -> geopandas.GeoSeries:
+def _ensure_geographic(s: geopandas.GeoSeries) -> geopandas.GeoSeries:
     if s.crs is None:
         raise ValueError("Input geometries must have a CRS set for this calculation")
     if not s.crs.is_geographic:
@@ -278,7 +583,7 @@ def area(
     m = _resolve_geo_method(method, kind="area")
 
     if m == "geodesic":
-        s_geo = _to_geographic(s)
+        s_geo = _ensure_geographic(s)
         if getattr(gpd.options, "geodesic_calculation", False):
             # GeoPandas geodesic option for area and length is in main (8619b68, Dec 2026), not in 1.2.x yet
             return s_geo.area.astype("float64", copy=False)
@@ -286,7 +591,7 @@ def area(
 
     if m == "spherely":
         spherely = _import_spherely()
-        s_geo = _to_geographic(s)
+        s_geo = _ensure_geographic(s)
         arr = s_geo.to_numpy()
         missing, empty = _missing_and_empty(arr)
         valid = ~(missing | empty)
@@ -379,12 +684,12 @@ def distance(
             return sa.distance(sb, align=align) if sb is not None else sa.distance(b)
 
     if m in {"geodesic", "spherely"}:
-        sa_geo = _to_geographic(sa)
+        sa_geo = _ensure_geographic(sa)
         arr_a = sa_geo.to_numpy()
         bad_a = np.logical_or(*_missing_and_empty(arr_a))
 
         if sb is not None:
-            sb_geo = _to_geographic(sb)
+            sb_geo = _ensure_geographic(sb)
             if sb_geo.crs != sa_geo.crs:
                 sb_geo = sb_geo.to_crs(sa_geo.crs)
             arr_b = sb_geo.to_numpy()
@@ -501,7 +806,7 @@ def centroid(
         elif crs == "spherely":
             spherely = _import_spherely()
             crs0 = s.crs
-            s_geo = _to_geographic(s)
+            s_geo = _ensure_geographic(s)
             arr = s_geo.to_numpy()
             missing, empty = _missing_and_empty(arr)
             valid = ~(missing | empty)

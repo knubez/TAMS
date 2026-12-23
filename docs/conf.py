@@ -212,4 +212,20 @@ def setup(app):
 
         return skip
 
+    def resolve_type_alias(app, env, node, contnode):
+        if node.get("refdomain") == "py" and node.get("reftype") == "class":
+            target = node.get("reftarget", "")
+            if target in ("PointLike", "tams.shapes.PointLike"):
+                return env.get_domain("py").resolve_xref(
+                    env,
+                    node["refdoc"],
+                    app.builder,
+                    "data",
+                    "tams.shapes.PointLike",
+                    node,
+                    contnode,
+                )
+        return None
+
     app.connect("autodoc-skip-member", skip_member)
+    app.connect("missing-reference", resolve_type_alias)

@@ -493,3 +493,182 @@ def test_spherely_integration():
     cen_proj = tams.util.centroid(gs_proj, method="spherely")
     assert cen_proj.crs == gs_proj.crs
     assert cen_proj.to_crs("EPSG:4326").iloc[0].equals_exact(cen.loc["ref"], tolerance=1e-6)
+
+
+def test_local_crs():
+    crs_m = tams.util.local_crs((10, 45))
+    assert isinstance(crs_m, CRS)
+    assert crs_m.is_projected
+    assert crs_m.coordinate_operation is not None
+    assert "Azimuthal Equidistant" in crs_m.coordinate_operation.method_name
+
+    crs_km = tams.util.local_crs((350, -20), proj="laea", units="km")
+    assert crs_km.is_projected
+    assert crs_km.coordinate_operation is not None
+    assert "Lambert Azimuthal Equal Area" in crs_km.coordinate_operation.method_name
+    params = {p.name: p.value for p in crs_km.coordinate_operation.params}
+    assert params["Longitude of natural origin"] == pytest.approx(-10.0)
+    assert params["Latitude of natural origin"] == pytest.approx(-20.0)
+    assert crs_km.axis_info[0].unit_name == "kilometre"
+
+    # 180 normalizes to -180
+    crs_180 = tams.util.local_crs((180, 0))
+    assert crs_180.coordinate_operation is not None
+    params_180 = {p.name: p.value for p in crs_180.coordinate_operation.params}
+    assert params_180["Longitude of natural origin"] == pytest.approx(-180.0)
+
+    with pytest.raises(ValueError, match="latitude"):
+        tams.util.local_crs((0, 95))
+    with pytest.raises(ValueError, match="proj must be"):
+        tams.util.local_crs((0, 0), proj="merc")
+    with pytest.raises(ValueError, match="units must be"):
+        tams.util.local_crs((0, 0), units="mi")
+
+
+@pytest.mark.parametrize("lat", [0, 45, 60])
+@pytest.mark.parametrize("proj", ["aeqd", "laea"])
+def test_to_geographic_circle_roundtrip(lat, proj):
+    r_km = 200.0
+    local_cir = tams.shapes.make_circle((0, 0), r_km)
+    geo_cir = tams.util.to_geographic(local_cir, origin=(10, lat), proj=proj, units="km")
+    assert isinstance(geo_cir, shapely.Polygon)
+    assert geo_cir.is_valid
+
+    # True geodesic area matches pi * r^2
+    gs = gpd.GeoSeries([geo_cir], crs="EPSG:4326")
+    area_km2 = tams.util.area(gs, method="geodesic").iat[0] / 1e6
+    assert area_km2 == pytest.approx(np.pi * r_km**2, rel=1e-2)
+
+    # Ellipse fit recovers physical circularity
+    ell = tams.fit_ellipse(geo_cir)
+    assert ell.eccentricity < 5e-3
+    assert ell.width == pytest.approx(2 * r_km * 1000, rel=5e-3)
+
+
+def test_to_geographic_antimeridian_and_geometry_types():
+    # Circle crossing ±180°
+    cir_km = tams.shapes.make_circle((0, 0), 250.0)
+    geo = tams.util.to_geographic(cir_km, origin=(180, 30), units="km")
+    assert isinstance(geo, shapely.MultiPolygon)
+    assert geo.is_valid
+    minx, _, maxx, _ = geo.bounds
+    assert minx >= -180.0 and maxx <= 180.0
+    area_km2 = tams.util.area(gpd.GeoSeries([geo], crs="EPSG:4326"), method="geodesic").iat[0] / 1e6
+    assert area_km2 == pytest.approx(np.pi * 250.0**2, rel=1e-2)
+
+    # Annulus (polygon with interior hole) crossing ±180°
+    donut_km = tams.shapes.make_circle((0, 0), 300.0).difference(
+        tams.shapes.make_circle((0, 0), 100.0)
+    )
+    geo_donut = tams.util.to_geographic(donut_km, origin=(179.5, 25), units="km")
+    assert isinstance(geo_donut, shapely.MultiPolygon)
+    assert geo_donut.is_valid
+    area_donut_km2 = (
+        tams.util.area(gpd.GeoSeries([geo_donut], crs="EPSG:4326"), method="geodesic").iat[0] / 1e6
+    )
+    assert area_donut_km2 == pytest.approx(np.pi * (300.0**2 - 100.0**2), rel=1e-2)
+
+    # LineString, MultiLineString, and LinearRing crossing ±180°
+    line_km = tams.shapes.make_line((-200, 0), (200, 0))
+    geo_line = tams.util.to_geographic(line_km, origin=(180, 20), units="km", max_segment_length=20)
+    assert isinstance(geo_line, shapely.MultiLineString)
+    assert geo_line.bounds[0] >= -180.0 and geo_line.bounds[2] <= 180.0
+
+    mls_km = shapely.MultiLineString(
+        [
+            tams.shapes.make_line((-200, -50), (200, -50)),
+            tams.shapes.make_line((-200, 50), (200, 50)),
+        ]
+    )
+    geo_mls = tams.util.to_geographic(mls_km, origin=(180, 20), units="km", max_segment_length=20)
+    assert isinstance(geo_mls, shapely.MultiLineString)
+    assert len(geo_mls.geoms) == 4
+    assert geo_mls.bounds[0] >= -180.0 and geo_mls.bounds[2] <= 180.0
+
+    ring_180 = shapely.LinearRing(tams.shapes.make_circle((0, 0), 200).exterior.coords)
+    geo_ring_180 = tams.util.to_geographic(ring_180, origin=(180, 20), units="km")
+    assert isinstance(geo_ring_180, shapely.MultiLineString)
+    assert geo_ring_180.bounds[0] >= -180.0 and geo_ring_180.bounds[2] <= 180.0
+
+    # MultiPolygon projected across ±180°
+    mp_km = shapely.MultiPolygon(
+        [tams.shapes.make_circle((0, 0), 150), tams.shapes.make_circle((300, 0), 50)]
+    )
+    geo_mp = tams.util.to_geographic(mp_km, origin=(180, 25), units="km")
+    assert isinstance(geo_mp, shapely.MultiPolygon)
+    assert geo_mp.is_valid
+    assert len(geo_mp.geoms) == 3
+    assert geo_mp.bounds[0] >= -180.0 and geo_mp.bounds[2] <= 180.0
+
+    # Point, MultiPoint, LinearRing (non-crossing), GeometryCollection
+    crs = tams.util.local_crs((10, 45), units="km")
+    pt_geo = tams.util.to_geographic(shapely.Point(0, 0), crs=crs)
+    assert isinstance(pt_geo, shapely.Point)
+    assert (pt_geo.x, pt_geo.y) == pytest.approx((10.0, 45.0), abs=1e-9)
+
+    mp_geo = tams.util.to_geographic(shapely.MultiPoint([(0, 0), (100, 0)]), crs=crs)
+    assert isinstance(mp_geo, shapely.MultiPoint)
+    assert len(mp_geo.geoms) == 2
+
+    ring_geo = tams.util.to_geographic(
+        shapely.LinearRing(tams.shapes.make_circle((0, 0), 50).exterior.coords), crs=crs
+    )
+    assert isinstance(ring_geo, shapely.LinearRing)
+
+    gc_geo = tams.util.to_geographic(
+        shapely.GeometryCollection([shapely.Point(0, 0), tams.shapes.make_square((0, 0), 50)]),
+        crs=crs,
+    )
+    assert isinstance(gc_geo, shapely.GeometryCollection)
+    assert len(gc_geo.geoms) == 2
+
+
+def test_to_geographic_densification_and_pole():
+    # High-latitude square with vs without max_segment_length (0 and None both skip)
+    sq = tams.shapes.make_square((0, 0), 1000.0)
+    coarse = tams.util.to_geographic(sq, origin=(0, 70), units="km")
+    coarse_zero = tams.util.to_geographic(sq, origin=(0, 70), units="km", max_segment_length=0)
+    dense = tams.util.to_geographic(sq, origin=(0, 70), units="km", max_segment_length=50.0)
+    assert isinstance(coarse, shapely.Polygon) and isinstance(dense, shapely.Polygon)
+    assert coarse.equals_exact(coarse_zero, 1e-12)
+    assert len(dense.exterior.coords) > len(coarse.exterior.coords)
+    # Densified northern/southern edges curve noticeably in latitude compared to 4-vertex coarse
+    assert dense.bounds[3] > coarse.bounds[3]
+
+    # Pole-enclosing circle (raw lon/lat ring; not a valid Plate Carree polygon)
+    polar = tams.util.to_geographic(
+        tams.shapes.make_circle((0, 0), 200.0), origin=(0, 90), units="km"
+    )
+    assert isinstance(polar, shapely.Polygon)
+    assert polar.bounds[1] > 87.0
+
+
+def test_to_geographic_validation_and_identity():
+    cir = tams.shapes.make_circle((0, 0), 1.0)
+    with pytest.raises(ValueError, match="Specify exactly one"):
+        tams.util.to_geographic(cir)
+    with pytest.raises(ValueError, match="Specify exactly one"):
+        tams.util.to_geographic(cir, origin=(0, 0), crs="EPSG:3857")
+    with pytest.raises(ValueError, match="target_crs must be geographic"):
+        tams.util.to_geographic(cir, origin=(0, 0), target_crs="EPSG:6933")
+    for bad_len in (-1, float("nan")):
+        with pytest.raises(ValueError, match="max_segment_length must be non-negative"):
+            tams.util.to_geographic(cir, origin=(0, 0), max_segment_length=bad_len)
+
+    # Same CRS (geographic) still splits polygons, lines, and collections across ±180°
+    overflow = tams.shapes.make_circle((180, 0), 5.0)
+    same = tams.util.to_geographic(overflow, crs="EPSG:4326")
+    assert isinstance(same, shapely.MultiPolygon)
+    assert same.bounds[0] >= -180.0 and same.bounds[2] <= 180.0
+
+    same_line = tams.util.to_geographic(tams.shapes.make_line((175, 0), (185, 0)), crs="EPSG:4326")
+    assert isinstance(same_line, shapely.MultiLineString)
+    assert same_line.bounds[0] >= -180.0 and same_line.bounds[2] <= 180.0
+
+    same_gc = tams.util.to_geographic(shapely.GeometryCollection([overflow]), crs="EPSG:4326")
+    assert isinstance(same_gc, shapely.GeometryCollection)
+    assert same_gc.bounds[0] >= -180.0 and same_gc.bounds[2] <= 180.0
+
+    # Empty geometry
+    empty = tams.util.to_geographic(shapely.Polygon(), origin=(0, 0))
+    assert empty.is_empty

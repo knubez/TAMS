@@ -14,7 +14,6 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import xarray as xr
-from shapely import Point, affinity
 
 if TYPE_CHECKING:
     from typing import Any, Self
@@ -127,19 +126,9 @@ class Blob:
     @property
     def polygon(self) -> Polygon:
         """The ellipse as a :class:`shapely.Polygon`."""
-        c = Point(self.center)
-        d = min(self.width, self.height)
-        circle = c.buffer(d / 2)
-        if self.width == self.height:
-            return circle
-        else:
-            ellipse = affinity.rotate(
-                affinity.scale(circle, xfact=self.width / d, yfact=self.height / d),
-                angle=self.angle,
-                origin=c,
-                use_radians=False,
-            )
-            return ellipse
+        from .shapes import make_ellipse
+
+        return make_ellipse(self.center, self.width, self.height, angle=self.angle)
 
     @property
     def ring(self) -> LinearRing:
