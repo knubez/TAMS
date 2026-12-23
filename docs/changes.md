@@ -99,7 +99,7 @@
 - Create and split 2-D Shapely shapes (squares, rectangles, circles, ellipses,
   arcs, sectors, cones, and circle-cones) using {mod}`tams.shapes`, and project
   local-plane shapes to WGS 84 (with antimeridian splitting) using
-  {func}`tams.util.local_crs` and {func}`tams.util.to_geographic`.
+  {func}`tams.util.local_crs` and {func}`tams.util.to_geographic` ({pull}`108`).
   See {doc}`/examples/shapes` for examples.
 
 [^split-lon]:
